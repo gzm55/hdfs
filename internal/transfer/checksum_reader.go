@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -104,11 +105,16 @@ func (cr *ChecksumReader) ReadChecksumInfo() (*BlockChecksum, error) {
 }
 
 func (cr *ChecksumReader) readChecksum(address string) (*BlockChecksum, error) {
-	if cr.DialFunc == nil {
-		cr.DialFunc = (&net.Dialer{}).DialContext
+	dialFunc := cr.DialFunc
+	if dialFunc == nil {
+		dialFunc = (&net.Dialer{}).DialContext
 	}
 
-	conn, err := cr.DialFunc(context.Background(), "tcp", address)
+	dialCtx, cancel := dialContextWithTimeout(cr.deadline, cr.ReadTimeout)
+	conn, err := dialFunc(dialCtx, "tcp", address)
+	if cancel != nil {
+		cancel()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +131,7 @@ func (cr *ChecksumReader) readChecksum(address string) (*BlockChecksum, error) {
 	}
 
 	resp, err := cr.readBlockChecksumResponse(
-		newDeadlineReader(conn, cr.ReadTimeout, &cr.deadline))
+		bufio.NewReader(newDeadlineReader(conn, cr.ReadTimeout, &cr.deadline)))
 	if err != nil {
 		return nil, err
 	}
@@ -155,21 +161,7 @@ func (cr *ChecksumReader) readChecksum(address string) (*BlockChecksum, error) {
 // |  varint length + OpReadBlockProto                         |
 // +-----------------------------------------------------------+
 func (cr *ChecksumReader) writeBlockChecksumRequest(w io.Writer) error {
-	header := []byte{0x00, dataTransferVersion, checksumBlockOp}
-
-	op := newChecksumBlockOp(cr.Block)
-	opBytes, err := makePrefixedMessage(op)
-	if err != nil {
-		return err
-	}
-
-	req := append(header, opBytes...)
-	_, err = w.Write(req)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return writeBlockOpRequest(w, checksumBlockOp, newChecksumBlockOp(cr.Block))
 }
 
 // The response from the datanode:
