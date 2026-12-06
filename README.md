@@ -468,7 +468,7 @@ and macOS, `.zip` for Windows), including native Apple Silicon builds.
 
 ## Building from source
 
-Go 1.25 or newer is required (`go.mod`); see the [Go installation guide][2].
+Go 1.26.9 or newer is required (`go.mod`); see the [Go installation guide][2].
 
     $ git clone https://github.com/wgzhao/hdfs.git
     $ cd hdfs
