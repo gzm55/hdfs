@@ -160,7 +160,7 @@ func putFromFile(client *hdfs.Client, source, dest string, destExists, destIsDir
 		if destIsDir {
 			dest = path.Join(dest, filepath.Base(source))
 		} else if !opts.force {
-			return &os.PathError{"put", dest, os.ErrExist}
+			return &os.PathError{"mkdir", dest, os.ErrExist}
 		}
 	}
 
