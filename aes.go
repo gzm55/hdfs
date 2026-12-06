@@ -10,6 +10,9 @@ import (
 // calculateIV `shifts` IV to given offset
 // based on calculateIV from AesCtrCryptoCodec.java
 func calculateIV(offset int64, initIV []byte) ([]byte, error) {
+	if offset < 0 {
+		return nil, fmt.Errorf("calculateIV: negative offset: %d", offset)
+	}
 	if len(initIV) != aes.BlockSize {
 		return nil, fmt.Errorf("calculateIV: invalid iv size: %v", len(initIV))
 	}

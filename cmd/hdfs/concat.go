@@ -24,6 +24,7 @@ func concat(args []string) {
 	if err != nil {
 		fatal(err)
 	}
+	target = resolvePath(client, target)
 
 	sources, err := expandPaths(client, paths[1:])
 	if err != nil {

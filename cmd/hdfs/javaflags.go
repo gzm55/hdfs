@@ -17,7 +17,11 @@ func stripBoolFlag(args []string, names ...string) ([]string, bool) {
 	out = append(out, args[0])
 	found := false
 
-	for _, arg := range args[1:] {
+	for i, arg := range args[1:] {
+		if arg == "--" {
+			out = append(out, args[i+1:]...)
+			break
+		}
 		matched := false
 		for _, name := range names {
 			if arg == name {
@@ -63,6 +67,26 @@ func defaultPreserveAttrs() preserveAttrs {
 	}
 }
 
+func mergeDefaultPreserve(p *preserveAttrs) {
+	p.timestamps = true
+	p.ownership = true
+	p.permissions = true
+}
+
+func isCpShortClusterWithPreserve(s string) bool {
+	hasOtherCpFlag := false
+	for _, c := range s {
+		switch c {
+		case 'f', 'd':
+			hasOtherCpFlag = true
+		case 'p':
+		default:
+			return false
+		}
+	}
+	return hasOtherCpFlag
+}
+
 // parseCpArgs removes cp's -p[topax] option from args and returns the
 // remaining options and positional arguments for getopt. Hadoop allows the
 // attribute letters directly attached to -p, which getopt cannot express.
@@ -83,11 +107,30 @@ func parseCpArgs(args []string) ([]string, preserveAttrs, error) {
 			continue
 		}
 
+		// Handle combined short options such as -fp, -pf, -pd before -p[topax].
+		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' &&
+			strings.ContainsRune(arg[1:], 'p') && isCpShortClusterWithPreserve(arg[1:]) {
+			var rest strings.Builder
+			for _, c := range arg[1:] {
+				if c == 'p' {
+					sawPreserve = true
+					mergeDefaultPreserve(&preserve)
+				} else {
+					rest.WriteRune(c)
+				}
+			}
+
+			if rest.Len() > 0 {
+				out = append(out, "-"+rest.String())
+			}
+			continue
+		}
+
 		if strings.HasPrefix(arg, "-p") && !strings.HasPrefix(arg, "--") {
 			sawPreserve = true
 			suffix := arg[2:]
 			if suffix == "" {
-				preserve = defaultPreserveAttrs()
+				mergeDefaultPreserve(&preserve)
 				continue
 			}
 
@@ -109,25 +152,6 @@ func parseCpArgs(args []string) ([]string, preserveAttrs, error) {
 				}
 			}
 
-			continue
-		}
-
-		// Handle combined short options such as -fp or -pf.
-		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' &&
-			isShortOptionCluster(arg[1:]) && strings.ContainsRune(arg[1:], 'p') {
-			var rest strings.Builder
-			for _, c := range arg[1:] {
-				if c == 'p' {
-					sawPreserve = true
-					preserve = defaultPreserveAttrs()
-				} else {
-					rest.WriteRune(c)
-				}
-			}
-
-			if rest.Len() > 0 {
-				out = append(out, "-"+rest.String())
-			}
 			continue
 		}
 
@@ -159,7 +183,11 @@ func parseGetmergeArgs(args []string) ([]string, bool, bool, error) {
 	addNewlines := false
 	skipEmpty := false
 
-	for _, arg := range args {
+	for i, arg := range args {
+		if arg == "--" {
+			paths = append(paths, args[i+1:]...)
+			break
+		}
 		switch arg {
 		case "-nl", "-n":
 			addNewlines = true

@@ -42,21 +42,23 @@ func chmod(args []string, recursive bool) {
 
 	visit := func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
-			return err
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+			return nil
 		}
 
 		if err := apply(p, fi); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			status = 1
-			return err
 		}
 		return nil
 	}
 
 	for _, p := range expanded {
 		if recursive {
-			err = client.Walk(p, visit)
-			if err != nil {
+			_ = client.Walk(p, visit)
+		} else if isOctal {
+			if err := client.Chmod(p, os.FileMode(octal)); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				status = 1
 			}

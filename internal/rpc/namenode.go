@@ -1,9 +1,11 @@
 package rpc
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -91,12 +93,15 @@ type NamenodeConnection struct {
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 	conn         net.Conn
+	reader       *bufio.Reader
 	host         *namenodeHost
 	hostList     []*namenodeHost
 	transport    transport
 
-	reqLock sync.Mutex
-	done    chan struct{}
+	reqLock   sync.Mutex
+	closed    bool
+	closeOnce sync.Once
+	done      chan struct{}
 }
 
 // NamenodeConnectionOptions represents the configurable options available
@@ -159,6 +164,9 @@ func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnecti
 		user = options.User
 	} else if options.KerberosClient != nil {
 		creds := options.KerberosClient.Credentials
+		if creds == nil {
+			return nil, errors.New("kerberos client is missing credentials")
+		}
 		// Keep the full principal component: the namenode compares the
 		// connection context user with the SASL-authenticated identity.
 		user = creds.UserName()
@@ -183,14 +191,14 @@ func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnecti
 		dialFunc:     options.DialFunc,
 		readTimeout:  options.ReadTimeout,
 		writeTimeout: options.WriteTimeout,
+		reader:       bufio.NewReaderSize(nil, 4096),
 		hostList:     hostList,
 		transport:    &basicTransport{clientID: clientId},
 
 		done: make(chan struct{}),
 	}
 
-	err := c.resolveConnection()
-	if err != nil {
+	if err := c.resolveConnection(); err != nil {
 		return nil, err
 	}
 
@@ -201,16 +209,21 @@ func NewNamenodeConnection(options NamenodeConnectionOptions) (*NamenodeConnecti
 }
 
 func (c *NamenodeConnection) resolveConnection() error {
+	_, err := c.resolveConnectionTracked()
+	return err
+}
+
+func (c *NamenodeConnection) resolveConnectionTracked() (reused bool, err error) {
 	if c.conn != nil {
-		// Refresh the deadlines before every request.
-		if err := c.setTimeout(); err != nil {
-			c.markFailure(err)
-			return err
+		// Refresh the deadlines before every request. If refreshing fails
+		// (e.g. closed/broken socket), drop the stale connection and fall
+		// through to reconnect.
+		if err := c.setTimeout(); err == nil {
+			return true, nil
 		}
-		return nil
+		c.closeConn()
 	}
 
-	var err error
 	if c.host != nil {
 		err = c.host.lastError
 	}
@@ -225,10 +238,28 @@ func (c *NamenodeConnection) resolveConnection() error {
 		}
 
 		c.host = host
-		c.conn, err = c.dialFunc(context.Background(), "tcp", host.address)
-		if err != nil {
+		c.transport = &basicTransport{clientID: c.ClientID}
+
+		dialCtx := context.Background()
+		var cancel context.CancelFunc
+		if d := c.dialTimeout(); d > 0 {
+			dialCtx, cancel = context.WithTimeout(dialCtx, d)
+		}
+		conn, dialErr := c.dialFunc(dialCtx, "tcp", host.address)
+		if cancel != nil {
+			cancel()
+		}
+		if dialErr != nil {
+			err = dialErr
 			c.markFailure(err)
 			continue
+		}
+
+		c.conn = conn
+		if c.reader == nil {
+			c.reader = bufio.NewReaderSize(conn, 4096)
+		} else {
+			c.reader.Reset(conn)
 		}
 
 		if err = c.setTimeout(); err != nil {
@@ -247,22 +278,48 @@ func (c *NamenodeConnection) resolveConnection() error {
 
 	if c.conn == nil {
 		if err == nil {
-			return errors.New("no namenode addresses configured")
+			return false, errors.New("no namenode addresses configured")
 		}
 
-		return fmt.Errorf("no available namenodes: %v", err)
+		return false, fmt.Errorf("no available namenodes: %w", err)
 	}
 
-	return nil
+	return false, nil
 }
 
-func (c *NamenodeConnection) markFailure(err error) {
+func (c *NamenodeConnection) dialTimeout() time.Duration {
+	if c.readTimeout > 0 && c.writeTimeout > 0 {
+		if c.readTimeout < c.writeTimeout {
+			return c.readTimeout
+		}
+		return c.writeTimeout
+	}
+	if c.readTimeout > 0 {
+		return c.readTimeout
+	}
+	return c.writeTimeout
+}
+
+func (c *NamenodeConnection) connReader() io.Reader {
+	if c.reader != nil {
+		return c.reader
+	}
+	return c.conn
+}
+
+func (c *NamenodeConnection) closeConn() {
 	if c.conn != nil {
 		c.conn.Close()
 		c.conn = nil
 	}
-	c.host.lastError = err
-	c.host.lastErrorAt = time.Now()
+}
+
+func (c *NamenodeConnection) markFailure(err error) {
+	c.closeConn()
+	if c.host != nil {
+		c.host.lastError = err
+		c.host.lastErrorAt = time.Now()
+	}
 }
 
 func (c *NamenodeConnection) setTimeout() error {
@@ -285,14 +342,26 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 	c.reqLock.Lock()
 	defer c.reqLock.Unlock()
 
+	if c.closed {
+		return io.ErrClosedPipe
+	}
+
 	c.currentRequestID++
+	if c.currentRequestID <= 0 {
+		c.currentRequestID = 1
+	}
 	requestID := c.currentRequestID
 
 	retries := 0
+	standbyRetries := 0
+	maxStandbyRetries := len(c.hostList) * 2
+	if maxStandbyRetries < 2 {
+		maxStandbyRetries = 2
+	}
 	var lastNetworkErr error
 
 	for {
-		err := c.resolveConnection()
+		reused, err := c.resolveConnectionTracked()
 		if err != nil {
 			// A retry can find every namenode in its backoff window. Report
 			// the original transport error instead, which is more useful.
@@ -304,7 +373,14 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 
 		err = c.transport.writeRequest(c.conn, method, requestID, req)
 		if err != nil {
-			c.markFailure(err)
+			if reused {
+				// Failure on an existing idle connection may simply be a
+				// server-side reap; drop the socket without penalizing the
+				// host so an immediate reconnect can succeed.
+				c.closeConn()
+			} else {
+				c.markFailure(err)
+			}
 			lastNetworkErr = err
 			if idempotentRPCMethods[method] && retries < maxIdempotentRetries {
 				retries++
@@ -313,13 +389,18 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 			return err
 		}
 
-		err = c.transport.readResponse(c.conn, method, requestID, resp)
+		err = c.transport.readResponse(c.connReader(), method, requestID, resp)
 		if err != nil {
 			if nerr, ok := err.(*NamenodeError); ok {
-				// Only retry on a standby exception.
+				// Only retry on a standby exception (bounded so slow standbys
+				// cannot loop indefinitely).
 				if nerr.exception == standbyExceptionClass {
 					c.markFailure(err)
-					continue
+					if standbyRetries < maxStandbyRetries {
+						standbyRetries++
+						continue
+					}
+					return err
 				}
 
 				// The response was read successfully; the connection is still
@@ -329,7 +410,11 @@ func (c *NamenodeConnection) Execute(method string, req proto.Message, resp prot
 
 			// A network error (including a timeout) leaves the connection in
 			// an unknown state, so don't reuse it for the next request.
-			c.markFailure(err)
+			if reused {
+				c.closeConn()
+			} else {
+				c.markFailure(err)
+			}
 			lastNetworkErr = err
 			if idempotentRPCMethods[method] && retries < maxIdempotentRetries {
 				retries++
@@ -382,7 +467,20 @@ func (c *NamenodeConnection) doNamenodeHandshake() error {
 		rpcVersion, serviceClass, authProtocol,
 	}
 
-	_, err := c.conn.Write(rpcHeader)
+	rrh := newRPCRequestHeader(handshakeCallID, c.ClientID)
+	cc := newConnectionContext(c.User, c.kerberosRealm)
+	packet, err := makeRPCPacket(rrh, cc)
+	if err != nil {
+		return err
+	}
+
+	if !token && !kerberos {
+		combined := append(rpcHeader, packet...)
+		_, err = c.conn.Write(combined)
+		return err
+	}
+
+	_, err = c.conn.Write(rpcHeader)
 	if err != nil {
 		return err
 	}
@@ -390,20 +488,13 @@ func (c *NamenodeConnection) doNamenodeHandshake() error {
 	if token {
 		err = c.doTokenHandshake()
 		if err != nil {
-			return fmt.Errorf("SASL handshake: %s", err)
+			return fmt.Errorf("SASL handshake: %w", err)
 		}
 	} else if kerberos {
 		err = c.doKerberosHandshake()
 		if err != nil {
-			return fmt.Errorf("SASL handshake: %s", err)
+			return fmt.Errorf("SASL handshake: %w", err)
 		}
-	}
-
-	rrh := newRPCRequestHeader(handshakeCallID, c.ClientID)
-	cc := newConnectionContext(c.User, c.kerberosRealm)
-	packet, err := makeRPCPacket(rrh, cc)
-	if err != nil {
-		return err
 	}
 
 	_, err = c.conn.Write(packet)
@@ -431,14 +522,19 @@ func (c *NamenodeConnection) renewLeases() {
 
 // Close terminates all underlying socket connections to remote server.
 func (c *NamenodeConnection) Close() error {
-	close(c.done)
+	c.closeOnce.Do(func() {
+		close(c.done)
+	})
 
-	// Ensure that we're not concurrently renewing leases.
+	// Ensure that we're not concurrently renewing leases or executing RPCs.
 	c.reqLock.Lock()
 	defer c.reqLock.Unlock()
 
+	c.closed = true
 	if c.conn != nil {
-		return c.conn.Close()
+		err := c.conn.Close()
+		c.conn = nil
+		return err
 	}
 
 	return nil

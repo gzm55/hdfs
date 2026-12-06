@@ -13,8 +13,9 @@ const defaultCopyQueueSize = 1024
 // the submitting goroutine runs the copy itself (ThreadPoolExecutor's
 // CallerRunsPolicy).
 type copyPool struct {
-	queue chan func() error
-	wg    sync.WaitGroup
+	queue     chan func() error
+	wg        sync.WaitGroup
+	closeOnce sync.Once
 
 	mu   sync.Mutex
 	errs []error
@@ -64,10 +65,13 @@ func (p *copyPool) submit(task func() error) {
 	}
 }
 
-// wait blocks until every submitted task has finished and returns the errors
-// they produced, in completion order.
+// wait blocks until every submitted task has finished, shuts down the worker
+// goroutines, and returns the errors they produced, in completion order.
 func (p *copyPool) wait() []error {
 	p.wg.Wait()
+	p.closeOnce.Do(func() {
+		close(p.queue)
+	})
 
 	p.mu.Lock()
 	defer p.mu.Unlock()

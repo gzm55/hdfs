@@ -8,11 +8,28 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// fileModeToHDFS converts a Go os.FileMode (which stores setuid/setgid/sticky
+// in high bits) or a raw POSIX 12-bit permission mode into HDFS's 12-bit
+// FsPermissionProto representation.
+func fileModeToHDFS(perm os.FileMode) uint32 {
+	mode := uint32(perm & 07777)
+	if perm&os.ModeSetuid != 0 {
+		mode |= 04000
+	}
+	if perm&os.ModeSetgid != 0 {
+		mode |= 02000
+	}
+	if perm&os.ModeSticky != 0 {
+		mode |= 01000
+	}
+	return mode
+}
+
 // Chmod changes the mode of the named file to mode.
 func (c *Client) Chmod(name string, perm os.FileMode) error {
 	req := &hdfs.SetPermissionRequestProto{
 		Src:        proto.String(name),
-		Permission: &hdfs.FsPermissionProto{Perm: proto.Uint32(uint32(perm))},
+		Permission: &hdfs.FsPermissionProto{Perm: proto.Uint32(fileModeToHDFS(perm))},
 	}
 	resp := &hdfs.SetPermissionResponseProto{}
 

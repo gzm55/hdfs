@@ -8,6 +8,10 @@ import (
 )
 
 func checksum(paths []string, verbose bool) {
+	if len(paths) == 0 {
+		fatalWithUsage()
+	}
+
 	expanded, client, err := getClientAndExpandedPaths(paths)
 	if err != nil {
 		fatal(err)

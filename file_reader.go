@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"os"
+	"strconv"
 	"time"
 
 	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
@@ -15,6 +18,8 @@ import (
 	"github.com/colinmarc/hdfs/v2/internal/transfer"
 	"google.golang.org/protobuf/proto"
 )
+
+var zeroPaddingBuf [4096]byte
 
 // A FileReader represents an existing file or directory in HDFS. It implements
 // io.Reader, io.ReaderAt, io.Seeker, and io.Closer, and can only be used for
@@ -161,6 +166,10 @@ func (f *FileReader) Checksum() ([]byte, error) {
 // ChecksumInfo returns the file checksum together with the algorithm name and
 // the serialized checksum bytes used by `hadoop fs -checksum`.
 func (f *FileReader) ChecksumInfo() (*FileChecksum, error) {
+	if f.closed {
+		return nil, io.ErrClosedPipe
+	}
+
 	if f.info.IsDir() {
 		return nil, &os.PathError{
 			"checksum",
@@ -234,12 +243,19 @@ func (f *FileReader) ChecksumInfo() (*FileChecksum, error) {
 
 		checksum.Write(info.Checksum)
 		totalLength += len(info.Checksum)
-		if paddedLength < totalLength {
+		for paddedLength < totalLength {
 			paddedLength *= 2
 		}
 	}
 
-	checksum.Write(make([]byte, paddedLength-totalLength))
+	for pad := paddedLength - totalLength; pad > 0; {
+		chunk := pad
+		if chunk > len(zeroPaddingBuf) {
+			chunk = len(zeroPaddingBuf)
+		}
+		checksum.Write(zeroPaddingBuf[:chunk])
+		pad -= chunk
+	}
 	md5sum := checksum.Sum(nil)
 
 	// Hadoop serializes MD5MD5CRC32FileChecksum as bytesPerCRC (int),
@@ -269,6 +285,12 @@ func (f *FileReader) Seek(offset int64, whence int) (int64, error) {
 		return 0, io.ErrClosedPipe
 	}
 
+	if f.blocks == nil && !f.info.IsDir() {
+		if err := f.getBlocks(); err != nil {
+			return f.offset, err
+		}
+	}
+
 	var off int64
 	switch whence {
 	case io.SeekStart:
@@ -276,7 +298,7 @@ func (f *FileReader) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		off = f.offset + offset
 	case io.SeekEnd:
-		off = f.info.Size() + offset
+		off = f.fileLength() + offset
 	default:
 		return f.offset, fmt.Errorf("invalid whence: %d", whence)
 	}
@@ -295,12 +317,16 @@ func (f *FileReader) Seek(offset int64, whence int) (int64, error) {
 		}
 
 		if f.blockReader != nil {
-			// If the seek is within the next few chunks, it's much more
-			// efficient to throw away a few bytes than to reconnect and start
-			// a read at the new offset.
-			err := f.blockReader.Skip(f.offset - f.blockReader.Offset)
-			if err == nil {
-				return f.offset, nil
+			// Only attempt an in-stream skip when the target file offset stays
+			// within the currently open block; compare block-local offsets
+			// rather than file-level offset against block-local Offset.
+			blockStart := int64(f.blockReader.Block.GetOffset())
+			blockEnd := blockStart + int64(f.blockReader.Block.GetB().GetNumBytes())
+			if off >= blockStart && off < blockEnd {
+				err := f.blockReader.Skip((off - blockStart) - f.blockReader.Offset)
+				if err == nil {
+					return f.offset, nil
+				}
 			}
 
 			// It isn't possible to seek within the current block, so reset such
@@ -344,12 +370,19 @@ func (f *FileReader) Read(b []byte) (int, error) {
 	}
 
 	for {
+		if f.offset >= f.fileLength() {
+			return 0, io.EOF
+		}
+
 		if f.blockReader == nil {
 			err := f.getNewBlockReader()
 			if err != nil {
 				return 0, err
 			}
 		}
+
+		prevOffset := f.offset
+		blockEnd := int64(f.blockReader.Block.GetOffset() + f.blockReader.Block.GetB().GetNumBytes())
 
 		var n int
 		var err error
@@ -380,6 +413,9 @@ func (f *FileReader) Read(b []byte) (int, error) {
 		f.blockReader = nil
 		if err != nil {
 			return n, err
+		}
+		if f.offset == prevOffset && f.offset < blockEnd {
+			return 0, io.ErrUnexpectedEOF
 		}
 	}
 }
@@ -454,7 +490,10 @@ func (f *FileReader) Readdir(n int) ([]os.FileInfo, error) {
 	for {
 		batch, remaining, err := f.readdir()
 		if err != nil {
-			return nil, &os.PathError{"readdir", f.name, interpretException(err)}
+			if len(res) == 0 {
+				return nil, &os.PathError{"readdir", f.name, interpretException(err)}
+			}
+			return res, &os.PathError{"readdir", f.name, interpretException(err)}
 		}
 
 		if len(batch) > 0 {
@@ -462,7 +501,7 @@ func (f *FileReader) Readdir(n int) ([]os.FileInfo, error) {
 		}
 
 		res = append(res, batch...)
-		if remaining == 0 || (n > 0 && len(res) >= n) {
+		if remaining == 0 || len(batch) == 0 || (n > 0 && len(res) >= n) {
 			break
 		}
 	}
@@ -538,9 +577,15 @@ func (f *FileReader) Readdirnames(n int) ([]string, error) {
 // Close implements io.Closer.
 func (f *FileReader) Close() error {
 	f.closed = true
+	if f.enc != nil {
+		clear(f.enc.key)
+		f.enc = nil
+	}
 
 	if f.blockReader != nil {
-		return f.blockReader.Close()
+		err := f.blockReader.Close()
+		f.blockReader = nil
+		return err
 	}
 
 	return nil
@@ -555,12 +600,13 @@ func (c *Client) datanodeReplicaVisibleLength(block *hdfs.LocatedBlockProto) (in
 	var lastErr error
 
 	for _, loc := range block.GetLocs() {
-		var address string
+		var host string
 		if c.options.UseDatanodeHostname {
-			address = fmt.Sprintf("%s:%d", loc.GetId().GetHostName(), loc.GetId().GetIpcPort())
+			host = loc.GetId().GetHostName()
 		} else {
-			address = fmt.Sprintf("%s:%d", loc.GetId().GetIpAddr(), loc.GetId().GetIpcPort())
+			host = loc.GetId().GetIpAddr()
 		}
+		address := net.JoinHostPort(host, strconv.FormatUint(uint64(loc.GetId().GetIpcPort()), 10))
 
 		// Always pass the block token through. Mirroring the Java client
 		// (Client.Connection: "try SASL if security is enabled or if the ugi
@@ -572,12 +618,16 @@ func (c *Client) datanodeReplicaVisibleLength(block *hdfs.LocatedBlockProto) (in
 		// to arrive via SASL for its access checks to pass. The handshake
 		// falls back to an unauthenticated connection when the datanode
 		// rejects SASL (block access tokens disabled).
+		readTimeout := c.options.DatanodeReadTimeout
+		if readTimeout == 0 {
+			readTimeout = c.options.NamenodeReadTimeout
+		}
 		options := rpc.DatanodeConnectionOptions{
 			Address:      address,
 			User:         c.namenode.User,
 			BlockToken:   block.GetBlockToken(),
 			DialFunc:     c.options.DatanodeDialFunc,
-			ReadTimeout:  c.options.NamenodeReadTimeout,
+			ReadTimeout:  readTimeout,
 			WriteTimeout: c.options.NamenodeWriteTimeout,
 		}
 
@@ -613,36 +663,50 @@ func (f *FileReader) getBlocks() error {
 	req := &hdfs.GetBlockLocationsRequestProto{
 		Src:    proto.String(f.name),
 		Offset: proto.Uint64(0),
-		Length: proto.Uint64(uint64(f.info.Size())),
+		Length: proto.Uint64(math.MaxInt64),
 	}
 	resp := &hdfs.GetBlockLocationsResponseProto{}
 
 	err := f.client.namenode.Execute("getBlockLocations", req, resp)
 	if err != nil {
-		return err
+		return &os.PathError{Op: "read", Path: f.name, Err: interpretException(err)}
 	}
 
-	if !f.info.IsDir() && resp.GetLocations().GetEcPolicy() != nil {
+	locs := resp.GetLocations()
+	if !f.info.IsDir() && locs.GetEcPolicy() != nil {
 		return &os.PathError{"open", f.name, ErrErasureCoded}
 	}
 
-	f.blocks = resp.GetLocations().GetBlocks()
-	f.underConstruction = resp.GetLocations().GetUnderConstruction()
+	f.blocks = locs.GetBlocks()
+	f.underConstruction = locs.GetUnderConstruction()
 
-	// For a file under construction, the namenode doesn't know the length of
-	// the last block (it only learns about it via hsync or when the file is
-	// closed), so query the datanode directly, like the Java client does.
+	// For a file under construction, include LastBlock if the namenode did not
+	// already include it in Blocks, and query the datanode for its visible
+	// length (the namenode only learns about it via hsync or close).
+	if f.underConstruction {
+		if lb := locs.GetLastBlock(); lb != nil && lb.GetB() != nil {
+			if len(f.blocks) == 0 || f.blocks[len(f.blocks)-1].GetB().GetBlockId() != lb.GetB().GetBlockId() {
+				f.blocks = append(f.blocks, lb)
+			}
+		}
+	}
+
 	if f.underConstruction && len(f.blocks) > 0 {
 		last := f.blocks[len(f.blocks)-1]
-		visible, err := f.client.datanodeReplicaVisibleLength(last)
-		if err != nil {
-			f.blocks = nil
-			f.underConstruction = false
-			return err
-		}
+		if last.GetB() != nil {
+			visible, err := f.client.datanodeReplicaVisibleLength(last)
+			if err != nil {
+				f.blocks = nil
+				f.underConstruction = false
+				return err
+			}
+			if visible < 0 {
+				visible = 0
+			}
 
-		last.GetB().NumBytes = proto.Uint64(uint64(visible))
-		f.ucLength = int64(last.GetOffset()) + visible
+			last.GetB().NumBytes = proto.Uint64(uint64(visible))
+			f.ucLength = int64(last.GetOffset()) + visible
+		}
 	}
 
 	return nil

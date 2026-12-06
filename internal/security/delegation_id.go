@@ -67,17 +67,17 @@ func ParseDelegationTokenIdentifier(data []byte) (*DelegationTokenIdentifier, er
 	}
 	ident.RealUser = realUser
 
-	issueDate, err := r.readVInt()
+	issueDate, err := r.readVLong()
 	if err != nil {
 		return nil, err
 	}
-	ident.IssueDate = int64(issueDate)
+	ident.IssueDate = issueDate
 
-	maxDate, err := r.readVInt()
+	maxDate, err := r.readVLong()
 	if err != nil {
 		return nil, err
 	}
-	ident.MaxDate = int64(maxDate)
+	ident.MaxDate = maxDate
 
 	seq, err := r.readVInt()
 	if err != nil {

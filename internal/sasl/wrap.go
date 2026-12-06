@@ -11,12 +11,16 @@ import (
 	"crypto/rc4"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"hash"
+	"math"
 )
 
 const (
-	macHMACLen    = 10
-	macMsgTypeLen = 2
-	macSeqNumLen  = 4
+	macHMACLen     = 10
+	macMsgTypeLen  = 2
+	macSeqNumLen   = 4
+	wrapOverhead   = macHMACLen + macMsgTypeLen + macSeqNumLen
 )
 
 // macMsgType is the RFC 2831 message type constant (version 0x0100).
@@ -27,35 +31,42 @@ var macMsgType = []byte{0x00, 0x01}
 type RFC2831Wrap struct {
 	qop string
 
-	kic, kis []byte
+	sendMAC hash.Hash
+	recvMAC hash.Hash
 
-	kcc, kcs  []byte
 	encryptor *rc4.Cipher
 	decryptor *rc4.Cipher
 
-	sendSeqNum int
-	readSeqNum int
+	sendSeqNum uint32
+	readSeqNum uint32
 }
 
 // NewRFC2831Wrap derives the signing/sealing keys from the RFC 2831 A1 value
 // for the given negotiated qop ("auth-int" or "auth-conf"). The cipher is the
 // one selected during the handshake; it is ignored for auth-int.
 func NewRFC2831Wrap(a1 string, qop string, cipher string) (*RFC2831Wrap, error) {
-	w := &RFC2831Wrap{qop: qop}
-
-	w.kic, w.kis = integrityKeys(a1)
 	if qop != QopIntegrity && qop != QopPrivacy {
 		return nil, errors.New("cannot wrap: negotiated qop does not protect data")
 	}
 
+	kic, kis := integrityKeys(a1)
+	w := &RFC2831Wrap{
+		qop:     qop,
+		sendMAC: hmac.New(md5.New, kic),
+		recvMAC: hmac.New(md5.New, kis),
+	}
+
 	if qop == QopPrivacy {
-		w.kcc, w.kcs = privacyKeys(a1, cipher)
-		encryptor, err := rc4.NewCipher(w.kcc)
+		kcc, kcs, err := privacyKeys(a1, cipher)
+		if err != nil {
+			return nil, err
+		}
+		encryptor, err := rc4.NewCipher(kcc)
 		if err != nil {
 			return nil, err
 		}
 
-		decryptor, err := rc4.NewCipher(w.kcs)
+		decryptor, err := rc4.NewCipher(kcs)
 		if err != nil {
 			return nil, err
 		}
@@ -70,16 +81,21 @@ func NewRFC2831Wrap(a1 string, qop string, cipher string) (*RFC2831Wrap, error) 
 // Wrap produces a single RFC 2831 wrapped message: [msg|hmac|msgType|seqnum],
 // with [msg|hmac] encrypted first if privacy was negotiated.
 func (w *RFC2831Wrap) Wrap(msg []byte) []byte {
+	if len(msg) > math.MaxInt-wrapOverhead {
+		panic("sasl: message too large to wrap")
+	}
 	seq := seqNumBytes(w.sendSeqNum)
-	out := make([]byte, 0, len(msg)+macHMACLen+macMsgTypeLen+macSeqNumLen)
+	out := make([]byte, 0, len(msg)+wrapOverhead)
 
 	// The HMAC is computed over the plaintext message.
-	mac := hmac.New(md5.New, w.kic)
-	mac.Write(seq[:])
-	mac.Write(msg)
+	w.sendMAC.Reset()
+	w.sendMAC.Write(seq[:])
+	w.sendMAC.Write(msg)
+	var sum [md5.Size]byte
+	macBytes := w.sendMAC.Sum(sum[:0])[:macHMACLen]
 
 	out = append(out, msg...)
-	out = append(out, mac.Sum(nil)[:macHMACLen]...)
+	out = append(out, macBytes...)
 
 	if w.qop == QopPrivacy {
 		w.encryptor.XORKeyStream(out, out)
@@ -122,11 +138,13 @@ func (w *RFC2831Wrap) Unwrap(input []byte) ([]byte, error) {
 	msg := payload[:dataLen]
 	wireMAC := payload[dataLen:]
 
-	mac := hmac.New(md5.New, w.kis)
-	mac.Write(seq[:])
-	mac.Write(msg)
+	w.recvMAC.Reset()
+	w.recvMAC.Write(seq[:])
+	w.recvMAC.Write(msg)
+	var sum [md5.Size]byte
+	expectedMAC := w.recvMAC.Sum(sum[:0])[:macHMACLen]
 
-	if !bytes.Equal(mac.Sum(nil)[:macHMACLen], wireMAC) {
+	if !hmac.Equal(expectedMAC, wireMAC) {
 		return nil, errors.New("digest-md5 wrapped message failed the integrity check")
 	}
 
@@ -134,9 +152,9 @@ func (w *RFC2831Wrap) Unwrap(input []byte) ([]byte, error) {
 	return msg, nil
 }
 
-func seqNumBytes(seqnum int) [4]byte {
+func seqNumBytes(seqnum uint32) [4]byte {
 	var out [4]byte
-	binary.BigEndian.PutUint32(out[:], uint32(seqnum))
+	binary.BigEndian.PutUint32(out[:], seqnum)
 	return out
 }
 
@@ -153,7 +171,7 @@ func integrityKeys(a1 string) ([]byte, []byte) {
 }
 
 // privacyKeys derives the digest-md5 privacy (sealing) keys from A1.
-func privacyKeys(a1 string, cipher string) ([]byte, []byte) {
+func privacyKeys(a1 string, cipher string) ([]byte, []byte, error) {
 	sum := h(a1)
 	var n int
 	switch cipher {
@@ -161,8 +179,10 @@ func privacyKeys(a1 string, cipher string) ([]byte, []byte) {
 		n = 5
 	case "rc4-56":
 		n = 7
-	default:
+	case "rc4":
 		n = md5.Size
+	default:
+		return nil, nil, fmt.Errorf("unsupported digest-md5 cipher: %q", cipher)
 	}
 
 	kcc := md5.Sum(append(sum[:n],
@@ -170,5 +190,5 @@ func privacyKeys(a1 string, cipher string) ([]byte, []byte) {
 	kcs := md5.Sum(append(sum[:n],
 		[]byte("Digest H(A1) to server-to-client sealing key magic constant")...))
 
-	return kcc[:], kcs[:]
+	return kcc[:], kcs[:], nil
 }

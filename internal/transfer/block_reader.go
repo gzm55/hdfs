@@ -1,18 +1,21 @@
 package transfer
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
-	"io/ioutil"
 	"net"
+	"os"
 	"time"
 
 	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
 	"google.golang.org/protobuf/proto"
 )
+
+var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 
 // BlockReader implements io.ReadCloser, for reading a block. It abstracts over
 // reading from multiple datanodes, in order to be robust to connection
@@ -72,6 +75,8 @@ func (br *BlockReader) SetDeadline(t time.Time) error {
 func (br *BlockReader) Read(b []byte) (int, error) {
 	if br.closed {
 		return 0, io.ErrClosedPipe
+	} else if !br.deadline.IsZero() && !time.Now().Before(br.deadline) {
+		return 0, os.ErrDeadlineExceeded
 	} else if uint64(br.Offset) >= br.Block.GetB().GetNumBytes() {
 		br.Close()
 		return 0, io.EOF
@@ -107,7 +112,7 @@ func (br *BlockReader) Read(b []byte) (int, error) {
 		n, err := br.stream.Read(b)
 		br.Offset += int64(n)
 		if err != nil && err != io.EOF {
-			br.stream = nil
+			br.closeConn()
 			br.datanodes.recordFailure(err)
 			if n > 0 {
 				return n, nil
@@ -149,7 +154,7 @@ func (br *BlockReader) Skip(n int64) error {
 			err = io.ErrUnexpectedEOF
 		}
 
-		br.stream = nil
+		br.closeConn()
 		br.datanodes.recordFailure(err)
 		return err
 	}
@@ -163,11 +168,17 @@ func (br *BlockReader) Skip(n int64) error {
 // Close implements io.Closer.
 func (br *BlockReader) Close() error {
 	br.closed = true
-	if br.conn != nil {
-		br.conn.Close()
-	}
+	br.closeConn()
 
 	return nil
+}
+
+func (br *BlockReader) closeConn() {
+	br.stream = nil
+	if br.conn != nil {
+		_ = br.conn.Close()
+		br.conn = nil
+	}
 }
 
 // connectNext pops a datanode from the list based on previous failures, and
@@ -175,12 +186,28 @@ func (br *BlockReader) Close() error {
 func (br *BlockReader) connectNext() error {
 	address := br.datanodes.next()
 
-	if br.DialFunc == nil {
-		br.DialFunc = (&net.Dialer{}).DialContext
+	dialFunc := br.DialFunc
+	if dialFunc == nil {
+		dialFunc = (&net.Dialer{}).DialContext
 	}
 
-	conn, err := br.DialFunc(context.Background(), "tcp", address)
+	dialCtx, cancel := dialContextWithTimeout(br.deadline, br.ReadTimeout)
+	conn, err := dialFunc(dialCtx, "tcp", address)
+	if cancel != nil {
+		cancel()
+	}
 	if err != nil {
+		return err
+	}
+
+	handshakeOK := false
+	defer func() {
+		if !handshakeOK {
+			_ = conn.Close()
+		}
+	}()
+
+	if err = conn.SetDeadline(br.deadline); err != nil {
 		return err
 	}
 
@@ -189,7 +216,14 @@ func (br *BlockReader) connectNext() error {
 		return err
 	}
 
-	resp, err := readBlockOpResponse(conn)
+	// Buffer reads from the datanode so small varint, packet header, and
+	// checksum reads coalesce into fewer syscalls and SetReadDeadline calls.
+	bufReader := bufio.NewReaderSize(
+		newDeadlineReader(conn, br.ReadTimeout, &br.deadline),
+		outboundPacketSize,
+	)
+
+	resp, err := readBlockOpResponse(bufReader)
 	if err != nil {
 		return err
 	} else if resp.GetStatus() != hdfs.Status_SUCCESS {
@@ -207,7 +241,7 @@ func (br *BlockReader) connectNext() error {
 		checksumTab = crc32.IEEETable
 		checksumSize = 4
 	case hdfs.ChecksumTypeProto_CHECKSUM_CRC32C:
-		checksumTab = crc32.MakeTable(crc32.Castagnoli)
+		checksumTab = castagnoliTable
 		checksumSize = 4
 	case hdfs.ChecksumTypeProto_CHECKSUM_NULL:
 		checksumTab = nil
@@ -222,33 +256,44 @@ func (br *BlockReader) connectNext() error {
 
 	chunkOffset := int64(readInfo.GetChunkOffset())
 	chunkSize := int(checksumInfo.GetBytesPerChecksum())
-	stream := newBlockReadStream(
-		newDeadlineReader(conn, br.ReadTimeout, &br.deadline),
-		chunkSize, checksumTab, checksumSize)
+	if chunkOffset > br.Offset {
+		return fmt.Errorf("datanode returned chunk offset %d past requested offset %d", chunkOffset, br.Offset)
+	}
+
+	stream := newBlockReadStream(bufReader, chunkSize, checksumTab, checksumSize)
 
 	// The read will start aligned to a chunk boundary, so we need to skip
 	// forward to the requested offset.
 	amountToDiscard := br.Offset - chunkOffset
 	if amountToDiscard > 0 {
-		_, err := io.CopyN(ioutil.Discard, stream, amountToDiscard)
+		_, err := io.CopyN(io.Discard, stream, amountToDiscard)
 		if err != nil {
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
 
-			conn.Close()
 			return err
 		}
 	}
 
 	br.stream = stream
 	br.conn = conn
-	err = br.conn.SetDeadline(br.deadline)
-	if err != nil {
-		return err
-	}
-
+	handshakeOK = true
 	return nil
+}
+
+func dialContextWithTimeout(deadline time.Time, timeout time.Duration) (context.Context, context.CancelFunc) {
+	var target time.Time
+	if timeout > 0 {
+		target = time.Now().Add(timeout)
+	}
+	if !deadline.IsZero() && (target.IsZero() || deadline.Before(target)) {
+		target = deadline
+	}
+	if target.IsZero() {
+		return context.Background(), nil
+	}
+	return context.WithDeadline(context.Background(), target)
 }
 
 // deadlineReader refreshes the read deadline before every read, implementing

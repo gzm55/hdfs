@@ -27,6 +27,7 @@ package security
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 )
 
@@ -83,7 +84,7 @@ func LoadCredentialsFile(filename string) (*Credentials, error) {
 
 	creds, err := ParseCredentials(data)
 	if err != nil {
-		return nil, fmt.Errorf("parsing %s: %s", filename, err)
+		return nil, fmt.Errorf("parsing %s: %w", filename, err)
 	}
 
 	return creds, nil
@@ -175,7 +176,7 @@ type byteReader struct {
 }
 
 func (r *byteReader) readN(n int) ([]byte, error) {
-	if n < 0 || r.pos+n > len(r.data) {
+	if n < 0 || n > len(r.data)-r.pos {
 		return nil, fmt.Errorf("unexpected end of token storage file (wanted %d bytes)", n)
 	}
 
@@ -195,7 +196,8 @@ func (r *byteReader) readByte() (byte, error) {
 }
 
 // readBytes reads a length-prefixed byte string: a vInt length followed by
-// that many bytes.
+// that many bytes. The returned slice is detached from r.data so retaining a
+// single token does not pin the entire credentials buffer in memory.
 func (r *byteReader) readBytes() ([]byte, error) {
 	n, err := r.readVInt()
 	if err != nil {
@@ -206,14 +208,19 @@ func (r *byteReader) readBytes() ([]byte, error) {
 		return nil, fmt.Errorf("negative byte string length: %d", n)
 	}
 
-	return r.readN(n)
+	b, err := r.readN(n)
+	if err != nil {
+		return nil, err
+	}
+
+	return bytes.Clone(b), nil
 }
 
-// readVInt reads a variable-length integer in the format of
+// readVLong reads a 64-bit variable-length integer in the format of
 // org.apache.hadoop.io.WritableUtils.readVLong. Values in [-112, 127] are
 // stored in a single byte; otherwise the first byte is negative and encodes
 // the number of following bytes, with negative values one's-complemented.
-func (r *byteReader) readVInt() (int, error) {
+func (r *byteReader) readVLong() (int64, error) {
 	first, err := r.readByte()
 	if err != nil {
 		return 0, err
@@ -224,7 +231,7 @@ func (r *byteReader) readVInt() (int, error) {
 	firstSigned := int8(first)
 	switch {
 	case firstSigned >= -112:
-		return int(firstSigned), nil
+		return int64(firstSigned), nil
 	case firstSigned < -120:
 		length = -119 - int(firstSigned)
 	default:
@@ -242,16 +249,33 @@ func (r *byteReader) readVInt() (int, error) {
 			return 0, err
 		}
 
-		i = i << 8
-		i = i | uint64(b)
+		i = (i << 8) | uint64(b)
+	}
+
+	if i > math.MaxInt64 {
+		return 0, fmt.Errorf("vLong value overflows int64")
 	}
 
 	// isNegativeVInt: for multi-byte values, negative iff firstByte < -120.
 	if firstSigned < -120 {
-		return int(int64(i) ^ -1), nil
+		return int64(i) ^ -1, nil
 	}
 
-	return int(i), nil
+	return int64(i), nil
+}
+
+// readVInt reads a variable-length integer that must fit in a Go int.
+func (r *byteReader) readVInt() (int, error) {
+	v, err := r.readVLong()
+	if err != nil {
+		return 0, err
+	}
+
+	if v < math.MinInt || v > math.MaxInt {
+		return 0, fmt.Errorf("vInt value out of range: %d", v)
+	}
+
+	return int(v), nil
 }
 
 // readText reads a string in the format of org.apache.hadoop.io.Text: a

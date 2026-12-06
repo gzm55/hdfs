@@ -14,7 +14,7 @@ func stat(args []string) {
 	}
 
 	format := "%y"
-	if strings.Contains(args[0], "%") {
+	if len(args) > 1 && strings.Contains(args[0], "%") {
 		format = args[0]
 		args = args[1:]
 	}
@@ -63,10 +63,8 @@ func formatStat(format string, name string, info os.FileInfo) string {
 				fmt.Fprintf(&buf, "%o", status.GetPermission().GetPerm())
 			}
 		case 'A':
-			mode := info.Mode().String()
-			if len(mode) > 1 {
-				buf.WriteString(mode[1:])
-			}
+			mode := formatPOSIXMode(info.Mode())
+			buf.WriteString(mode[1:])
 		case 'b':
 			fmt.Fprintf(&buf, "%d", info.Size())
 		case 'F':

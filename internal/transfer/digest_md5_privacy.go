@@ -7,19 +7,21 @@ import (
 	"crypto/rc4"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"net"
-	"syscall"
+	"os"
+	"sync/atomic"
 	"time"
 )
 
 type digestMD5PrivacyConn struct {
-	conn         net.Conn
-	readDeadline time.Time
+	conn             net.Conn
+	readDeadlineUnix atomic.Int64
 
-	sendSeqNum int
-	readSeqNum int
+	sendSeqNum uint32
+	readSeqNum uint32
 
 	decodeMAC hash.Hash
 	encodeMAC hash.Hash
@@ -31,7 +33,7 @@ type digestMD5PrivacyConn struct {
 	writeBuf bytes.Buffer
 }
 
-// digestMD5PrivacyConn returns a net.Conn wrapper that peforms md5-digest
+// digestMD5PrivacyConn returns a net.Conn wrapper that performs md5-digest
 // encryption on data passing over it.
 func newDigestMD5PrivacyConn(conn net.Conn, kic, kis, kcc, kcs []byte) digestMD5Conn {
 	encryptor, _ := rc4.NewCipher(kcc)
@@ -58,13 +60,26 @@ func (d *digestMD5PrivacyConn) RemoteAddr() net.Addr {
 	return d.conn.RemoteAddr()
 }
 
+func (d *digestMD5PrivacyConn) setReadDeadlineValue(t time.Time) {
+	if t.IsZero() {
+		d.readDeadlineUnix.Store(0)
+	} else {
+		d.readDeadlineUnix.Store(t.UnixNano())
+	}
+}
+
+func (d *digestMD5PrivacyConn) readDeadlineExpired() bool {
+	ns := d.readDeadlineUnix.Load()
+	return ns != 0 && time.Now().UnixNano() > ns
+}
+
 func (d *digestMD5PrivacyConn) SetDeadline(t time.Time) error {
-	d.readDeadline = t
+	d.setReadDeadlineValue(t)
 	return d.conn.SetDeadline(t)
 }
 
 func (d *digestMD5PrivacyConn) SetReadDeadline(t time.Time) error {
-	d.readDeadline = t
+	d.setReadDeadlineValue(t)
 	return d.conn.SetReadDeadline(t)
 }
 
@@ -73,8 +88,8 @@ func (d *digestMD5PrivacyConn) SetWriteDeadline(t time.Time) error {
 }
 
 func (d *digestMD5PrivacyConn) Read(b []byte) (int, error) {
-	if !d.readDeadline.IsZero() && d.readDeadline.Before(time.Now()) {
-		return 0, syscall.ETIMEDOUT
+	if d.readDeadlineExpired() {
+		return 0, os.ErrDeadlineExceeded
 	}
 
 	if len(b) == 0 {
@@ -90,21 +105,28 @@ func (d *digestMD5PrivacyConn) Read(b []byte) (int, error) {
 		return 0, err
 	}
 
-	var sz int32
-	err = binary.Read(d.conn, binary.BigEndian, &sz)
-	if err != nil {
+	var lenBytes [4]byte
+	if _, err = io.ReadFull(d.conn, lenBytes[:]); err != nil {
 		return 0, err
+	}
+	sz := int32(binary.BigEndian.Uint32(lenBytes[:]))
+	if sz < minSaslFrameLen || sz > maxSaslFrameLen {
+		return 0, fmt.Errorf("invalid digest-md5 privacy frame length: %d", sz)
 	}
 
 	d.readBuf.Reset()
 	d.readBuf.Grow(int(sz))
-	_, err = io.CopyN(&d.readBuf, d.conn, int64(sz))
-	if err != nil {
+	if _, err = io.CopyN(&d.readBuf, d.conn, int64(sz)); err != nil {
+		d.readBuf.Reset()
+		if err == io.EOF {
+			return 0, io.ErrUnexpectedEOF
+		}
 		return 0, err
 	}
 
 	decoded, err := d.decode(d.readBuf.Bytes())
 	if err != nil {
+		d.readBuf.Reset()
 		return 0, err
 	}
 
@@ -114,12 +136,21 @@ func (d *digestMD5PrivacyConn) Read(b []byte) (int, error) {
 
 func (d *digestMD5PrivacyConn) decode(input []byte) (out []byte, err error) {
 	inputLen := len(input)
-	if inputLen < saslIntegrityPrefixLength {
+	if inputLen < minSaslFrameLen {
 		return nil, errors.New("invalid response from datanode: bad response length")
 	}
 
 	seqNumStart := inputLen - macSeqNumLen
 	msgTypeStart := seqNumStart - macMsgTypeLen
+
+	seqBuf := seqNumEncodeBytes(d.readSeqNum)
+	msgType := input[msgTypeStart : msgTypeStart+macMsgTypeLen]
+	seqNum := input[seqNumStart : seqNumStart+macSeqNumLen]
+
+	// Validate framing fields before mutating RC4 stream state.
+	if !bytes.Equal(macMsgType[:], msgType) || !bytes.Equal(seqNum, seqBuf[:]) {
+		return nil, errors.New("invalid response from datanode: invalid frame header")
+	}
 
 	encryptedLen := inputLen - macMsgTypeLen - macSeqNumLen
 	d.decryptor.XORKeyStream(input[:encryptedLen], input[:encryptedLen])
@@ -127,13 +158,10 @@ func (d *digestMD5PrivacyConn) decode(input []byte) (out []byte, err error) {
 	origHash := input[encryptedLen-macHMACLen : encryptedLen]
 	encryptedLen -= macHMACLen
 
-	seqBuf := lenEncodeBytes(d.readSeqNum)
-	hmac := msgHMAC(d.decodeMAC, seqBuf, input[:encryptedLen])
+	var sum [md5.Size]byte
+	expectedMAC := msgHMACBuf(d.decodeMAC, seqBuf, input[:encryptedLen], &sum)
 
-	msgType := input[msgTypeStart : msgTypeStart+macMsgTypeLen]
-	seqNum := input[seqNumStart : seqNumStart+macSeqNumLen]
-
-	if !bytes.Equal(hmac, origHash) || !bytes.Equal(macMsgType[:], msgType) || !bytes.Equal(seqNum, seqBuf[:]) {
+	if !hmac.Equal(expectedMAC, origHash) {
 		return nil, errors.New("invalid response from datanode: HMAC check failed")
 	}
 
@@ -143,26 +171,34 @@ func (d *digestMD5PrivacyConn) decode(input []byte) (out []byte, err error) {
 
 func (d *digestMD5PrivacyConn) Write(b []byte) (int, error) {
 	inputLen := len(b)
-	seqBuf := lenEncodeBytes(d.sendSeqNum)
+	seqBuf := seqNumEncodeBytes(d.sendSeqNum)
 
 	encryptedLen := inputLen + macHMACLen
-	outputLen := macDataLen + encryptedLen + macMsgTypeLen + macSeqNumLen
+	finalLength := encryptedLen + macMsgTypeLen + macSeqNumLen
+	outputLen := macDataLen + finalLength
 	d.writeBuf.Reset()
 	d.writeBuf.Grow(outputLen)
 
-	finalLength := encryptedLen + macMsgTypeLen + macSeqNumLen
-	binary.Write(&d.writeBuf, binary.BigEndian, int32(finalLength))
+	var lenBytes [4]byte
+	binary.BigEndian.PutUint32(lenBytes[:], uint32(finalLength))
+	d.writeBuf.Write(lenBytes[:])
 	d.writeBuf.Write(b)
 
-	hmac := msgHMAC(d.encodeMAC, seqBuf, b)
-	d.writeBuf.Write(hmac)
+	var sum [md5.Size]byte
+	d.writeBuf.Write(msgHMACBuf(d.encodeMAC, seqBuf, b, &sum))
 
 	toEncrypt := d.writeBuf.Bytes()[macDataLen:]
 	d.encryptor.XORKeyStream(toEncrypt, toEncrypt)
 	d.writeBuf.Write(macMsgType[:])
-	binary.Write(&d.writeBuf, binary.BigEndian, int32(d.sendSeqNum))
+	d.writeBuf.Write(seqBuf[:])
 
 	d.sendSeqNum++
-	n, err := d.writeBuf.WriteTo(d.conn)
-	return int(n), err
+	wr, err := d.writeBuf.WriteTo(d.conn)
+	if err != nil {
+		return 0, err
+	}
+	if wr != int64(outputLen) {
+		return 0, io.ErrShortWrite
+	}
+	return inputLen, nil
 }

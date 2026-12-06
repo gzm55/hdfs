@@ -67,8 +67,9 @@ type BlockWriter struct {
 	// Once a write/ack failure makes the pipeline unusable (either because
 	// Recover is unset, or because recovery itself failed), failed is set and
 	// failure holds the *PipelineError returned by every subsequent call.
-	failed  bool
-	failure error
+	failed         bool
+	failure        error
+	lastAckedSeqno int
 }
 
 // SetDeadline sets the deadline for future Write, Flush, and Close calls. A
@@ -123,8 +124,10 @@ func (bw *BlockWriter) Write(b []byte) (int, error) {
 		if n < len(b) {
 			// Nothing (or not everything) made it into the recovered stream's
 			// buffers, so the remainder must be written again.
-			n, err = bw.stream.Write(b[n:])
-			bw.Offset += int64(n)
+			var n2 int
+			n2, err = bw.stream.Write(b[n:])
+			n += n2
+			bw.Offset += int64(n2)
 		} else {
 			// All of b is preserved in the recovered stream (either queued in
 			// unacked packets waiting for replay, or in the write buffer).
@@ -173,8 +176,9 @@ func (bw *BlockWriter) recoverPipeline(failErr error) error {
 	// successor stream needs the packets and buffered bytes to replay.
 	var buf []byte
 	var unacked []outboundPacket
-	var ackedOffset int64
+	ackedOffset := bw.Offset
 	if bw.stream != nil {
+		bw.lastAckedSeqno = bw.stream.getLastAckedSeqno()
 		buf, unacked, ackedOffset = bw.stream.recoverySnapshot()
 		bw.stream = nil
 	}
@@ -253,9 +257,11 @@ func (bw *BlockWriter) fail(err error) error {
 	}
 	bw.failed = true
 
-	seqno := 0
+	seqno := bw.lastAckedSeqno
 	if bw.stream != nil {
-		seqno = bw.stream.getLastAckedSeqno()
+		if s := bw.stream.getLastAckedSeqno(); s > seqno {
+			seqno = s
+		}
 		_ = bw.stream.abort(err)
 		bw.stream = nil
 	}
@@ -325,9 +331,12 @@ func (bw *BlockWriter) Close() error {
 	}
 
 	bw.closed = true
-	if bw.conn != nil {
-		defer bw.conn.Close()
-	}
+	defer func() {
+		if bw.conn != nil {
+			_ = bw.conn.Close()
+			bw.conn = nil
+		}
+	}()
 
 	if bw.stream != nil {
 		// TODO: on failure, set up a recovery pipeline instead of giving up.
@@ -353,13 +362,23 @@ func (bw *BlockWriter) connectNext() error {
 // handshake: during recovery they delimit the data acknowledged by the old
 // pipeline and the data the client may still send.
 func (bw *BlockWriter) connectNextWith(minBytesRcvd, maxBytesRcvd int64) error {
-	address := getDatanodeAddress(bw.pipelineNodes()[0].GetId(), bw.UseDatanodeHostname)
-
-	if bw.DialFunc == nil {
-		bw.DialFunc = (&net.Dialer{}).DialContext
+	nodes := bw.pipelineNodes()
+	if len(nodes) == 0 {
+		return errors.New("no datanodes available for block")
 	}
 
-	conn, err := bw.DialFunc(context.Background(), "tcp", address)
+	address := getDatanodeAddress(nodes[0].GetId(), bw.UseDatanodeHostname)
+
+	dialFunc := bw.DialFunc
+	if dialFunc == nil {
+		dialFunc = (&net.Dialer{}).DialContext
+	}
+
+	dialCtx, cancel := dialContextWithTimeout(bw.deadline, 0)
+	conn, err := dialFunc(dialCtx, "tcp", address)
+	if cancel != nil {
+		cancel()
+	}
 	if err != nil {
 		return err
 	}
@@ -423,8 +442,8 @@ func (bw *BlockWriter) currentStage() hdfs.OpWriteBlockProto_BlockConstructionSt
 }
 
 func (bw *BlockWriter) generationTimestamp() int64 {
-	if bw.Append {
-		return int64(bw.Block.B.GetGenerationStamp())
+	if bw.Append || bw.recovering {
+		return int64(bw.Block.GetB().GetGenerationStamp())
 	}
 
 	return 0

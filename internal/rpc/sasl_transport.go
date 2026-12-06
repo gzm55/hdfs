@@ -1,7 +1,6 @@
 package rpc
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 
@@ -50,18 +49,21 @@ func (t *saslTransport) readResponse(r io.Reader, method string, requestID int32
 			return err
 		}
 
-		err = readRPCPacket(bytes.NewReader(decrypted), rrh, resp)
+		err = readRPCPacketFromSlice(decrypted, rrh, resp)
 		if err != nil {
 			return err
 		}
 	} else {
 		// Verify the checksum; the blob is just a normal RPC response.
-		_, err = wrapToken.Verify(t.sessionKey, keyusage.GSSAPI_ACCEPTOR_SEAL)
+		ok, err := wrapToken.Verify(t.sessionKey, keyusage.GSSAPI_ACCEPTOR_SEAL)
 		if err != nil {
-			return fmt.Errorf("unverifiable message from namenode: %s", err)
+			return fmt.Errorf("unverifiable message from namenode: %w", err)
+		}
+		if !ok {
+			return fmt.Errorf("unverifiable message from namenode: checksum mismatch")
 		}
 
-		err = readRPCPacket(bytes.NewReader(wrapToken.Payload), rrh, resp)
+		err = readRPCPacketFromSlice(wrapToken.Payload, rrh, resp)
 		if err != nil {
 			return err
 		}

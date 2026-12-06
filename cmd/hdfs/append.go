@@ -18,13 +18,14 @@ func appendToFile(args []string) {
 		fatal(err)
 	}
 
-	dest := dests[0]
 	client, err := getClient(nn)
 	if err != nil {
 		fatal(err)
 	}
+	dest := resolvePath(client, dests[0])
 
 	var writer *hdfs.FileWriter
+	created := false
 	info, err := client.Stat(dest)
 	if err == nil {
 		if info.IsDir() {
@@ -34,6 +35,7 @@ func appendToFile(args []string) {
 		writer, err = client.Append(dest)
 	} else if os.IsNotExist(err) {
 		writer, err = client.Create(dest)
+		created = true
 	} else {
 		fatal(err)
 	}
@@ -42,23 +44,19 @@ func appendToFile(args []string) {
 		fatal(err)
 	}
 
-	for _, source := range args[:len(args)-1] {
-		var reader io.Reader
-		if source == "-" {
-			reader = os.Stdin
+	abortWriter := func() {
+		if created {
+			_ = writer.Abandon()
+			_ = client.Remove(dest)
 		} else {
-			file, err := os.Open(source)
-			if err != nil {
-				writer.Close()
-				fatal(err)
-			}
-
-			defer file.Close()
-			reader = file
+			_ = writer.Close()
 		}
+	}
 
-		if _, err := io.Copy(writer, reader); err != nil {
-			writer.Close()
+	buf := make([]byte, copyBufSize)
+	for _, source := range args[:len(args)-1] {
+		if err := copyAppendSource(writer, source, buf); err != nil {
+			abortWriter()
 			fatal(err)
 		}
 	}
@@ -66,4 +64,20 @@ func appendToFile(args []string) {
 	if err := closeWriter(writer); err != nil {
 		fatal(err)
 	}
+}
+
+func copyAppendSource(writer *hdfs.FileWriter, source string, buf []byte) error {
+	if source == "-" {
+		_, err := io.CopyBuffer(writer, os.Stdin, buf)
+		return err
+	}
+
+	file, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	_, err = io.CopyBuffer(writer, file, buf)
+	return err
 }

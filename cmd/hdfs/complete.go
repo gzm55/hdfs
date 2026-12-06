@@ -105,14 +105,19 @@ func completePath(fragment string) {
 	}
 
 	fullPath := paths[0]
-	if fullPath == "" {
+	if fragment == "" {
 		fullPath = userDir(client) + "/"
-	} else if hasGlob(fullPath) {
-		return
+	} else {
+		if !path.IsAbs(fullPath) {
+			fullPath = resolvePath(client, fullPath)
+		}
+		if hasGlob(fullPath) {
+			return
+		}
 	}
 
 	var dir, prefix string
-	if strings.HasSuffix(fragment, "/") {
+	if fragment == "" || strings.HasSuffix(fragment, "/") {
 		dir = fullPath
 		prefix = ""
 	} else {
@@ -123,6 +128,7 @@ func completePath(fragment string) {
 	if err != nil {
 		return
 	}
+	defer dirReader.Close()
 
 	// 1000 entries should align with what HDFS returns. If not, well, it was
 	// going to be slow anyway.

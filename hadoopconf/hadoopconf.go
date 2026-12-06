@@ -4,8 +4,8 @@ package hadoopconf
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
-	"io/ioutil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -91,7 +91,7 @@ func Load(path string) (HadoopConf, error) {
 	for _, file := range confFiles {
 		fileConf, err := LoadFile(filepath.Join(path, file))
 		if err != nil {
-			return conf, err
+			return nil, err
 		} else if fileConf == nil {
 			continue
 		}
@@ -113,8 +113,8 @@ func Load(path string) (HadoopConf, error) {
 //
 // If the file does not exist, LoadFile returns a nil map and a nil error.
 func LoadFile(path string) (HadoopConf, error) {
-	data, err := ioutil.ReadFile(path)
-	if os.IsNotExist(err) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	} else if err != nil {
 		return nil, err
@@ -122,12 +122,16 @@ func LoadFile(path string) (HadoopConf, error) {
 
 	pList := propertyList{}
 	if err := xml.Unmarshal(data, &pList); err != nil {
-		return nil, fmt.Errorf("%s: %s", path, err)
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 
 	conf := make(HadoopConf, len(pList.Property))
 	for _, prop := range pList.Property {
-		conf[prop.Name] = prop.Value
+		name := strings.TrimSpace(prop.Name)
+		if name == "" {
+			continue
+		}
+		conf[name] = strings.TrimSpace(prop.Value)
 	}
 
 	return conf, nil
@@ -153,7 +157,7 @@ func (conf HadoopConf) Namenodes() []string {
 	}
 
 	if fs != "" {
-		if u, err := url.Parse(fs); err == nil && u.Host != "" {
+		if u, err := url.Parse(fs); err == nil && u.Host != "" && (u.Scheme == "" || strings.EqualFold(u.Scheme, "hdfs")) {
 			for _, ns := range conf.nameservices() {
 				if ns == u.Host {
 					// u.Host is a nameservice, not a namenode; do not fall
@@ -197,9 +201,13 @@ func (conf HadoopConf) NamenodesForNameservice(ns string) []string {
 	}
 
 	var nns []string
-	if nnids, ok := conf["dfs.ha.namenodes."+ns]; ok {
+	if nnids := strings.TrimSpace(conf["dfs.ha.namenodes."+ns]); nnids != "" {
 		for _, nnid := range strings.Split(nnids, ",") {
-			addr, ok := conf["dfs.namenode.rpc-address."+ns+"."+strings.TrimSpace(nnid)]
+			nnid = strings.TrimSpace(nnid)
+			if nnid == "" {
+				continue
+			}
+			addr, ok := conf["dfs.namenode.rpc-address."+ns+"."+nnid]
 			if ok && addr != "" {
 				nns = append(nns, addr)
 			}

@@ -1,7 +1,6 @@
 package hdfs
 
 import (
-	"crypto/cipher"
 	"errors"
 	"os"
 	"time"
@@ -13,11 +12,9 @@ import (
 
 var ErrReplicating = errors.New("replication in progress")
 
-// IsErrReplicating returns true if the passed error is an os.PathError wrapping
-// ErrReplicating.
+// IsErrReplicating returns true if the passed error is, or wraps, ErrReplicating.
 func IsErrReplicating(err error) bool {
-	pe, ok := err.(*os.PathError)
-	return ok && pe.Err == ErrReplicating
+	return errors.Is(err, ErrReplicating)
 }
 
 // ErrWritePipelineFailed indicates that the datanode write pipeline failed and
@@ -46,16 +43,21 @@ type FileWriter struct {
 	offset      int64
 
 	blockWriter *transfer.BlockWriter
+	lastBlock   *hdfs.ExtendedBlockProto
 	deadline    time.Time
 
-	// Key and IV for transparent encryption support.
-	enc *transparentEncryptionInfo
+	// Key and IV for transparent encryption support, plus a reusable scratch
+	// buffer to avoid per-Write heap allocations when encrypting.
+	enc    *transparentEncryptionInfo
+	encBuf []byte
 
 	// failure is set once a write pipeline fails. While non-nil, Write, Flush
 	// and Close fail fast, and Close never asks the namenode to complete the
 	// file (which would leave a truncated file that looks healthy).
 	failure error
-	// abandoned is set after Abandon succeeds; the writer is then unusable.
+	// closed is set after Close completes successfully on the namenode.
+	closed bool
+	// abandoned is set after Abandon tears down local state; the writer is then unusable.
 	abandoned bool
 }
 
@@ -179,7 +181,7 @@ func (c *Client) createFileWithFlag(name string, replication int, blockSize int6
 func (c *Client) createFileWithOptions(name string, replication int, blockSize int64, perm os.FileMode, createFlag uint32, storagePolicy string) (*FileWriter, error) {
 	createReq := &hdfs.CreateRequestProto{
 		Src:                   proto.String(name),
-		Masked:                &hdfs.FsPermissionProto{Perm: proto.Uint32(uint32(perm))},
+		Masked:                &hdfs.FsPermissionProto{Perm: proto.Uint32(fileModeToHDFS(perm))},
 		ClientName:            proto.String(c.namenode.ClientName),
 		CreateFlag:            proto.Uint32(createFlag),
 		CreateParent:          proto.Bool(false),
@@ -212,12 +214,17 @@ func (c *Client) createFileWithOptions(name string, replication int, blockSize i
 		}
 	}
 
+	var fileId *uint64
+	if fs := createResp.GetFs(); fs != nil {
+		fileId = fs.FileId
+	}
+
 	return &FileWriter{
 		client:      c,
 		name:        name,
 		replication: replication,
 		blockSize:   blockSize,
-		fileId:      createResp.Fs.FileId,
+		fileId:      fileId,
 		enc:         enc,
 	}, nil
 }
@@ -247,10 +254,32 @@ func (c *Client) Append(name string) (*FileWriter, error) {
 		return nil, &os.PathError{"append", name, interpretException(err)}
 	}
 
+	stat := appendResp.GetStat()
+	var fileId *uint64
+	if stat != nil {
+		fileId = stat.FileId
+	}
+
+	// Helper to release the namenode lease if post-RPC setup fails.
+	releaseAppendLease := func() {
+		var last *hdfs.ExtendedBlockProto
+		if b := appendResp.GetBlock(); b != nil {
+			last = b.GetB()
+		}
+		completeReq := &hdfs.CompleteRequestProto{
+			Src:        proto.String(name),
+			ClientName: proto.String(c.namenode.ClientName),
+			Last:       last,
+			FileId:     fileId,
+		}
+		_ = c.namenode.Execute("complete", completeReq, &hdfs.CompleteResponseProto{})
+	}
+
 	var enc *transparentEncryptionInfo
-	if appendResp.GetStat().GetFileEncryptionInfo() != nil {
-		enc, err = c.kmsGetKey(appendResp.GetStat().GetFileEncryptionInfo())
+	if stat.GetFileEncryptionInfo() != nil {
+		enc, err = c.kmsGetKey(stat.GetFileEncryptionInfo())
 		if err != nil {
+			releaseAppendLease()
 			return nil, &os.PathError{"append", name, err}
 		}
 	}
@@ -258,10 +287,10 @@ func (c *Client) Append(name string) (*FileWriter, error) {
 	f := &FileWriter{
 		client:      c,
 		name:        name,
-		replication: int(appendResp.Stat.GetBlockReplication()),
-		blockSize:   int64(appendResp.Stat.GetBlocksize()),
-		fileId:      appendResp.Stat.FileId,
-		offset:      int64(*appendResp.Stat.Length),
+		replication: int(stat.GetBlockReplication()),
+		blockSize:   int64(stat.GetBlocksize()),
+		fileId:      fileId,
+		offset:      int64(stat.GetLength()),
 		enc:         enc,
 	}
 
@@ -276,14 +305,15 @@ func (c *Client) Append(name string) (*FileWriter, error) {
 		f.client.options.DatanodeDialFunc,
 		block.GetBlockToken())
 	if err != nil {
-		return nil, err
+		releaseAppendLease()
+		return nil, &os.PathError{"append", name, err}
 	}
 
 	f.blockWriter = &transfer.BlockWriter{
 		ClientName:          f.client.namenode.ClientName,
 		Block:               block,
 		BlockSize:           f.blockSize,
-		Offset:              int64(block.B.GetNumBytes()),
+		Offset:              int64(block.GetB().GetNumBytes()),
 		Append:              true,
 		UseDatanodeHostname: f.client.options.UseDatanodeHostname,
 		DialFunc:            dialFunc,
@@ -292,7 +322,8 @@ func (c *Client) Append(name string) (*FileWriter, error) {
 
 	err = f.blockWriter.SetDeadline(f.deadline)
 	if err != nil {
-		return nil, err
+		releaseAppendLease()
+		return nil, &os.PathError{"append", name, err}
 	}
 
 	return f, nil
@@ -329,7 +360,7 @@ func (f *FileWriter) SetDeadline(t time.Time) error {
 // of this, it is important that Close is called after all data has been
 // written.
 func (f *FileWriter) Write(b []byte) (int, error) {
-	if f.abandoned {
+	if f.abandoned || f.closed {
 		return 0, &os.PathError{Op: "write", Path: f.name, Err: os.ErrClosed}
 	}
 	if f.failure != nil {
@@ -351,13 +382,30 @@ func (f *FileWriter) Write(b []byte) (int, error) {
 			if f.enc.stream == nil {
 				f.enc.stream, err = aesCreateCTRStream(f.offset, f.enc)
 				if err != nil {
-					return 0, err
+					return off, err
 				}
 			}
-			n, err = cipher.StreamWriter{S: f.enc.stream, W: f.blockWriter}.Write(b[off:])
-			// If blockWriter writes less than expected bytes,
-			// we must recreate stream chipher, since it's internal counter goes forward.
-			if n != len(b[off:]) {
+
+			// Encrypt into a reusable scratch buffer capped to the remaining
+			// space in the current block so we never allocate per Write or
+			// over-encrypt across block boundaries.
+			const maxEncChunk = 65536
+			chunkLen := len(b) - off
+			if chunkLen > maxEncChunk {
+				chunkLen = maxEncChunk
+			}
+			if rem := f.blockSize - f.blockWriter.Offset; rem > 0 && int64(chunkLen) > rem {
+				chunkLen = int(rem)
+			}
+			if cap(f.encBuf) < chunkLen {
+				f.encBuf = make([]byte, chunkLen)
+			}
+			dst := f.encBuf[:chunkLen]
+			f.enc.stream.XORKeyStream(dst, b[off:off+chunkLen])
+
+			n, err = f.blockWriter.Write(dst)
+			if n != chunkLen {
+				// Recreate the CTR stream at the exact committed offset next time.
 				f.enc.stream = nil
 			}
 		} else {
@@ -385,7 +433,7 @@ func (f *FileWriter) Write(b []byte) (int, error) {
 // to Flush, it is still necessary to call Close once all data has been
 // written.
 func (f *FileWriter) Flush() error {
-	if f.abandoned {
+	if f.abandoned || f.closed {
 		return &os.PathError{Op: "flush", Path: f.name, Err: os.ErrClosed}
 	}
 	if f.failure != nil {
@@ -415,7 +463,7 @@ func (f *FileWriter) Flush() error {
 // Even immediately after a call to Sync, it is still necessary to call Close
 // once all data has been written.
 func (f *FileWriter) Sync() error {
-	if f.abandoned {
+	if f.abandoned || f.closed {
 		return &os.PathError{Op: "sync", Path: f.name, Err: os.ErrClosed}
 	}
 	if f.failure != nil {
@@ -449,6 +497,9 @@ func (f *FileWriter) Close() error {
 	if f.abandoned {
 		return &os.PathError{Op: "close", Path: f.name, Err: os.ErrClosed}
 	}
+	if f.closed {
+		return nil
+	}
 	// A failed pipeline must never be "completed". The last block is only
 	// partially replicated, so asking the namenode to complete the file would
 	// produce a truncated file that looks healthy.
@@ -456,32 +507,38 @@ func (f *FileWriter) Close() error {
 		return f.failure
 	}
 
-	var lastBlock *hdfs.ExtendedBlockProto
 	if f.blockWriter != nil {
-		lastBlock = f.blockWriter.Block.GetB()
-
-		// Close the blockWriter, flushing any buffered packets.
-		err := f.finalizeBlock()
+		// Close the blockWriter, flushing any buffered packets. Capture the
+		// ExtendedBlockProto *after* Close() so any generation-stamp update
+		// from pipeline recovery is reflected, and save it in f.lastBlock so
+		// Close() retries after ErrReplicating pass the same Last block.
+		lastBlock, err := f.finalizeBlock()
 		if err != nil {
 			return f.recordFailure(err)
 		}
+		f.lastBlock = lastBlock
 	}
 
 	completeReq := &hdfs.CompleteRequestProto{
 		Src:        proto.String(f.name),
 		ClientName: proto.String(f.client.namenode.ClientName),
-		Last:       lastBlock,
+		Last:       f.lastBlock,
 		FileId:     f.fileId,
 	}
 	completeResp := &hdfs.CompleteResponseProto{}
 
 	err := f.client.namenode.Execute("complete", completeReq, completeResp)
 	if err != nil {
-		return &os.PathError{"create", f.name, err}
-	} else if completeResp.GetResult() == false {
+		return &os.PathError{"create", f.name, interpretException(err)}
+	} else if !completeResp.GetResult() {
 		return &os.PathError{"create", f.name, ErrReplicating}
 	}
 
+	f.closed = true
+	if f.enc != nil {
+		clear(f.enc.key)
+		f.enc = nil
+	}
 	return nil
 }
 
@@ -497,7 +554,7 @@ func (f *FileWriter) Close() error {
 // deadline has been set. Even immediately after a call to Hsync, it is still
 // necessary to call Close once all data has been written.
 func (f *FileWriter) Hsync() error {
-	if f.abandoned {
+	if f.abandoned || f.closed {
 		return &os.PathError{Op: "hsync", Path: f.name, Err: os.ErrClosed}
 	}
 	if f.failure != nil {
@@ -568,10 +625,16 @@ func (f *FileWriter) Abandon() error {
 	}
 
 	// Drop local state first so no socket or goroutine survives, even if the
-	// namenode rejects the request.
+	// namenode rejects the request. Mark abandoned immediately so the torn-down
+	// writer cannot be reused if abandonBlock fails.
 	block := f.blockWriter.Block.GetB()
 	f.blockWriter.Abort()
 	f.blockWriter = nil
+	f.abandoned = true
+	if f.enc != nil {
+		clear(f.enc.key)
+		f.enc = nil
+	}
 
 	req := &hdfs.AbandonBlockRequestProto{
 		B:      block,
@@ -585,7 +648,6 @@ func (f *FileWriter) Abandon() error {
 		return &os.PathError{Op: "abandon", Path: f.name, Err: interpretException(err)}
 	}
 
-	f.abandoned = true
 	f.failure = nil
 	return nil
 }
@@ -593,14 +655,14 @@ func (f *FileWriter) Abandon() error {
 func (f *FileWriter) startNewBlock() error {
 	var previous *hdfs.ExtendedBlockProto
 	if f.blockWriter != nil {
-		previous = f.blockWriter.Block.GetB()
-
 		// TODO: We don't actually need to wait for previous blocks to ack before
 		// continuing.
-		err := f.finalizeBlock()
+		var err error
+		previous, err = f.finalizeBlock()
 		if err != nil {
 			return err
 		}
+		f.lastBlock = previous
 	}
 
 	addBlockReq := &hdfs.AddBlockRequestProto{
@@ -666,13 +728,15 @@ func (f *FileWriter) recoveryStampFunc() func(*hdfs.ExtendedBlockProto) (*hdfs.L
 	}
 }
 
-func (f *FileWriter) finalizeBlock() error {
+func (f *FileWriter) finalizeBlock() (*hdfs.ExtendedBlockProto, error) {
 	err := f.blockWriter.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	// Finalize the block on the namenode.
+	// Finalize the block on the namenode. Read Block.GetB() *after*
+	// blockWriter.Close() so any pipeline-recovery generation stamp update is
+	// preserved.
 	lastBlock := f.blockWriter.Block.GetB()
 	lastBlock.NumBytes = proto.Uint64(uint64(f.blockWriter.Offset))
 	updateReq := &hdfs.UpdateBlockForPipelineRequestProto{
@@ -683,9 +747,9 @@ func (f *FileWriter) finalizeBlock() error {
 
 	err = f.client.namenode.Execute("updateBlockForPipeline", updateReq, updateResp)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	f.blockWriter = nil
-	return nil
+	return lastBlock, nil
 }

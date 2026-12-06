@@ -2,10 +2,8 @@ package main
 
 import (
 	"errors"
-	"net/url"
 	"os"
 	"path"
-	"regexp"
 	"strings"
 
 	"github.com/colinmarc/hdfs/v2"
@@ -26,31 +24,68 @@ func userDir(client *hdfs.Client) string {
 	return path.Join("/user", user)
 }
 
-// normalizePaths parses the hosts out of HDFS URLs, and turns relative paths
-// into absolute ones (by appending /user/<user>). If multiple HDFS urls with
-// differing hosts are passed in, it returns an error.
+// resolvePath converts a relative HDFS path into an absolute one under
+// /user/<user>.
+func resolvePath(client *hdfs.Client, p string) string {
+	if !path.IsAbs(p) {
+		return path.Join(userDir(client), p)
+	}
+	return p
+}
+
+// normalizePaths parses the hosts out of HDFS URLs and cleans path components
+// without mangling glob characters ('?', '[', '*') or literal '#', '%', ':'.
+// If multiple HDFS urls with differing hosts are passed in, it returns an error.
 func normalizePaths(paths []string) ([]string, string, error) {
 	namenode := ""
 	cleanPaths := make([]string, 0, len(paths))
 
 	for _, rawurl := range paths {
-		url, err := url.Parse(rawurl)
-		if err != nil {
-			return nil, "", err
-		}
-
-		if url.Host != "" {
-			if namenode != "" && namenode != url.Host {
+		host, p := splitHDFSURL(rawurl)
+		if host != "" {
+			if namenode != "" && namenode != host {
 				return nil, "", errMultipleNamenodeUrls
 			}
 
-			namenode = url.Host
+			namenode = host
 		}
 
-		cleanPaths = append(cleanPaths, path.Clean(url.Path))
+		cleanPaths = append(cleanPaths, path.Clean(p))
 	}
 
 	return cleanPaths, namenode, nil
+}
+
+// splitHDFSURL extracts the authority (host[:port]) and path from a URI like
+// "hdfs://nn:9000/dir/file?glob" without invoking net/url.Parse, which would
+// strip '?' queries, '#' fragments, or reject literal '%' characters in HDFS
+// paths and globs.
+func splitHDFSURL(raw string) (host, p string) {
+	idx := strings.Index(raw, "://")
+	if idx <= 0 {
+		return "", raw
+	}
+	// Verify scheme characters per RFC 3986 so a path like "a:b://c" isn't
+	// mistaken for a URL.
+	for i := 0; i < idx; i++ {
+		c := raw[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return "", raw
+		}
+		if !isAlpha && !isDigit && c != '+' && c != '-' && c != '.' {
+			return "", raw
+		}
+	}
+
+	rest := raw[idx+3:]
+	slash := strings.IndexByte(rest, '/')
+	if slash < 0 {
+		// e.g. "hdfs://nn:9000" refers to the root directory "/"
+		return rest, "/"
+	}
+	return rest[:slash], rest[slash:]
 }
 
 func getClientAndExpandedPaths(paths []string) ([]string, *hdfs.Client, error) {
@@ -72,11 +107,23 @@ func getClientAndExpandedPaths(paths []string) ([]string, *hdfs.Client, error) {
 	return expanded, client, nil
 }
 
-// TODO: not really sure checking for a leading \ is the way to test for
-// escapedness.
+// hasGlob reports whether fragment contains an unescaped glob metacharacter
+// ('*', '?', or '[').
 func hasGlob(fragment string) bool {
-	match, _ := regexp.MatchString(`([^\\]|^)[[*?]`, fragment)
-	return match
+	escaped := false
+	for i := 0; i < len(fragment); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch fragment[i] {
+		case '\\':
+			escaped = true
+		case '*', '?', '[':
+			return true
+		}
+	}
+	return false
 }
 
 // expandGlobs recursively expands globs in a filepath. It assumes the paths
@@ -99,9 +146,6 @@ func expandGlobs(client *hdfs.Client, globbedPath string) ([]string, error) {
 	if len(parts) > splitAt+1 {
 		next = parts[splitAt+1]
 		remainder = path.Join(parts[splitAt+2:]...)
-	} else {
-		next = ""
-		remainder = ""
 	}
 
 	list, err := client.ReadDir(base)
@@ -114,14 +158,18 @@ func expandGlobs(client *hdfs.Client, globbedPath string) ([]string, error) {
 		return nil, err
 	}
 
+	moreGlobs := hasGlob(next) || hasGlob(remainder)
 	for _, fi := range list {
-		match, _ := path.Match(glob, fi.Name())
+		match, err := path.Match(glob, fi.Name())
+		if err != nil {
+			return nil, err
+		}
 		if !match {
 			continue
 		}
 
 		newPath := path.Join(base, fi.Name(), next, remainder)
-		if hasGlob(newPath) {
+		if moreGlobs {
 			if fi.IsDir() {
 				children, err := expandGlobs(client, newPath)
 				if err != nil {
@@ -130,7 +178,7 @@ func expandGlobs(client *hdfs.Client, globbedPath string) ([]string, error) {
 
 				res = append(res, children...)
 			}
-		} else {
+		} else if next != "" {
 			_, err := client.Stat(newPath)
 			if os.IsNotExist(err) {
 				continue
@@ -138,6 +186,9 @@ func expandGlobs(client *hdfs.Client, globbedPath string) ([]string, error) {
 				return nil, err
 			}
 
+			res = append(res, newPath)
+		} else {
+			// Matched leaf directly from ReadDir(base); no extra Stat needed.
 			res = append(res, newPath)
 		}
 	}

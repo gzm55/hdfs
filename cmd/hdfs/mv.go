@@ -24,7 +24,7 @@ func mv(paths []string, force, treatDestAsFile bool) {
 		fatal(err)
 	}
 
-	dest := paths[len(paths)-1]
+	dest := resolvePath(client, paths[len(paths)-1])
 	sources, err := expandPaths(client, paths[:len(paths)-1])
 	if err != nil {
 		fatal(err)

@@ -21,10 +21,11 @@ type putOptions struct {
 	queueSize   int
 }
 
-// preservedRemoteDir records a remote directory whose modification time must
-// be restored after its children have been created.
+// preservedRemoteDir records a remote directory whose attributes must be
+// restored after its children have been created.
 type preservedRemoteDir struct {
 	remote string
+	mode   os.FileMode
 	mtime  time.Time
 }
 
@@ -38,14 +39,18 @@ func put(args []string, opts putOptions) error {
 		fatal(err)
 	}
 
-	dest := dests[0]
 	client, err := getClient(nn)
 	if err != nil {
 		fatal(err)
 	}
 
+	dest := resolvePath(client, dests[0])
 	destInfo, statErr := client.Stat(dest)
-	destIsDir := statErr == nil && destInfo.IsDir()
+	if statErr != nil && !os.IsNotExist(statErr) {
+		fatal(statErr)
+	}
+	destExists := statErr == nil
+	destIsDir := destExists && destInfo.IsDir()
 	if len(args) > 2 && !destIsDir {
 		fatal(&os.PathError{"put", dest, errors.New("destination must be a directory")})
 	}
@@ -74,7 +79,7 @@ func put(args []string, opts putOptions) error {
 			continue
 		}
 
-		if err := putFromFile(client, source, dest, opts, pool, &preservedDirs); err != nil {
+		if err := putFromFile(client, source, dest, destExists, destIsDir, opts, pool, &preservedDirs); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			status = 1
 			if firstErr == nil {
@@ -89,10 +94,18 @@ func put(args []string, opts putOptions) error {
 		}
 	}
 
-	// Children first: creating files under a directory updates its mtime.
+	// Children first: creating files under a directory updates its mtime, and
+	// applying read-only permissions earlier would block creating children.
 	for i := len(preservedDirs) - 1; i >= 0; i-- {
 		dir := preservedDirs[i]
 		if err := client.Chtimes(dir.remote, dir.mtime, dir.mtime); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+		if err := client.Chmod(dir.remote, dir.mode); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			status = 1
 			if firstErr == nil {
@@ -127,8 +140,10 @@ func putFromStdin(client *hdfs.Client, dest string, opts putOptions) {
 		fatal(err)
 	}
 
-	if _, err := io.Copy(writer, os.Stdin); err != nil {
-		writer.Close()
+	buf := make([]byte, copyBufSize)
+	if _, err := io.CopyBuffer(writer, os.Stdin, buf); err != nil {
+		_ = writer.Abandon()
+		_ = client.Remove(dest)
 		fatal(err)
 	}
 
@@ -137,23 +152,20 @@ func putFromStdin(client *hdfs.Client, dest string, opts putOptions) {
 	}
 }
 
-func putFromFile(client *hdfs.Client, source, dest string, opts putOptions, pool *copyPool, preservedDirs *[]preservedRemoteDir) error {
+func putFromFile(client *hdfs.Client, source, dest string, destExists, destIsDir bool, opts putOptions, pool *copyPool, preservedDirs *[]preservedRemoteDir) error {
 	// If the destination is an existing directory, place it inside. Otherwise,
 	// the destination is really the parent directory, and we need to rename the
 	// source directory as we copy.
-	existing, err := client.Stat(dest)
-	if err == nil {
-		if existing.IsDir() {
+	if destExists {
+		if destIsDir {
 			dest = path.Join(dest, filepath.Base(source))
 		} else if !opts.force {
 			return &os.PathError{"mkdir", dest, os.ErrExist}
 		}
-	} else if !os.IsNotExist(err) {
-		return err
 	}
 
 	mode := os.FileMode(0755)
-	err = filepath.Walk(source, func(p string, fi os.FileInfo, err error) error {
+	err := filepath.Walk(source, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -167,22 +179,23 @@ func putFromFile(client *hdfs.Client, source, dest string, opts putOptions, pool
 		// forward slashes.
 		fullDest := path.Join(dest, filepath.ToSlash(rel))
 		if fi.IsDir() {
-			dirMode := mode
-			if opts.preserve {
-				dirMode = hdfsPermissions(fi.Mode())
+			if opts.force {
+				err = client.MkdirAll(fullDest, mode)
+			} else {
+				err = client.Mkdir(fullDest, mode)
 			}
-
-			if err := client.Mkdir(fullDest, dirMode); err != nil {
+			if err != nil {
 				return err
 			}
 			if opts.preserve {
-				*preservedDirs = append(*preservedDirs, preservedRemoteDir{fullDest, fi.ModTime()})
+				*preservedDirs = append(*preservedDirs, preservedRemoteDir{fullDest, hdfsPermissions(fi.Mode()), fi.ModTime()})
 			}
 			return nil
 		}
 
+		fileInfo := fi
 		task := func() error {
-			return putOneFile(client, p, fullDest, fi, opts)
+			return putOneFile(client, p, fullDest, fileInfo, opts)
 		}
 
 		if pool == nil {
@@ -199,6 +212,20 @@ func putFromFile(client *hdfs.Client, source, dest string, opts putOptions, pool
 // putOneFile copies a single local file to HDFS, preserving its attributes
 // when requested.
 func putOneFile(client *hdfs.Client, source, dest string, fi os.FileInfo, opts putOptions) error {
+	// Open and validate the local file before creating the HDFS destination so
+	// unreadable files or symlinks to directories never leave 0-byte HDFS files.
+	reader, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+
+	if stat, err := reader.Stat(); err != nil {
+		return err
+	} else if stat.IsDir() {
+		return &os.PathError{Op: "put", Path: source, Err: errors.New("is a directory")}
+	}
+
 	perm := os.FileMode(0)
 	if opts.preserve {
 		perm = hdfsPermissions(fi.Mode())
@@ -209,20 +236,12 @@ func putOneFile(client *hdfs.Client, source, dest string, fi os.FileInfo, opts p
 		return err
 	}
 
-	reader, err := os.Open(source)
+	buf := make([]byte, copyBufSize)
+	_, err = io.CopyBuffer(writer, reader, buf)
 	if err != nil {
-		writer.Close()
+		_ = writer.Abandon()
+		_ = client.Remove(dest)
 		return err
-	}
-
-	_, err = io.Copy(writer, reader)
-	closeErr := reader.Close()
-	if err != nil {
-		writer.Close()
-		return err
-	} else if closeErr != nil {
-		writer.Close()
-		return closeErr
 	}
 
 	if err := closeWriter(writer); err != nil {
@@ -231,6 +250,10 @@ func putOneFile(client *hdfs.Client, source, dest string, fi os.FileInfo, opts p
 
 	if opts.preserve {
 		if err := preserveRemoteTimes(client, dest, fi); err != nil {
+			return err
+		}
+		// Apply exact mode via Chmod because Create masks permissions with HDFS umask.
+		if err := client.Chmod(dest, perm); err != nil {
 			return err
 		}
 	}

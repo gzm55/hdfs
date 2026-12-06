@@ -144,3 +144,36 @@ func TestNamenodesDeduped(t *testing.T) {
 
 	assert.Equal(t, []string{"namenode1:8020"}, conf.Namenodes())
 }
+
+func TestNamenodesIgnoresNonHDFSSchemes(t *testing.T) {
+	assert.Nil(t, HadoopConf{"fs.defaultFS": "s3a://mybucket"}.Namenodes())
+	assert.Nil(t, HadoopConf{"fs.defaultFS": "viewfs://cluster"}.Namenodes())
+	assert.Equal(t, []string{"nn1:8020"}, HadoopConf{"fs.defaultFS": "HDFS://nn1:8020"}.Namenodes())
+}
+
+func TestLoadFileTrimsWhitespaceAndLoadReturnsNilOnError(t *testing.T) {
+	dir := t.TempDir()
+	core := `<configuration>
+  <property>
+    <name>  fs.defaultFS  </name>
+    <value>
+      hdfs://nn1:8020
+    </value>
+  </property>
+</configuration>`
+	err := os.WriteFile(dir+"/core-site.xml", []byte(core), 0644)
+	require.NoError(t, err)
+
+	conf, err := Load(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "hdfs://nn1:8020", conf["fs.defaultFS"])
+	assert.Equal(t, []string{"nn1:8020"}, conf.Namenodes())
+
+	// Adding malformed hdfs-site.xml must make Load return nil, err.
+	err = os.WriteFile(dir+"/hdfs-site.xml", []byte("<configuration><broken"), 0644)
+	require.NoError(t, err)
+
+	conf, err = Load(dir)
+	assert.Error(t, err)
+	assert.Nil(t, conf)
+}

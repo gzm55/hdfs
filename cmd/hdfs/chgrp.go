@@ -22,7 +22,7 @@ func chgrp(args []string, recursive bool) {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			status = 1
-			return err
+			return nil
 		}
 
 		// Changing a group to its current value is a no-op, and the
@@ -31,11 +31,9 @@ func chgrp(args []string, recursive bool) {
 			return nil
 		}
 
-		err = client.Chown(p, "", group)
-		if err != nil {
+		if err := client.Chown(p, "", group); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			status = 1
-			return err
 		}
 
 		return nil
@@ -43,18 +41,14 @@ func chgrp(args []string, recursive bool) {
 
 	for _, p := range expanded {
 		if recursive {
-			err = client.Walk(p, visit)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				status = 1
-			}
+			_ = client.Walk(p, visit)
 		} else {
 			info, err := client.Stat(p)
 			if err != nil {
 				fatal(err)
 			}
 
-			visit(p, info, nil)
+			_ = visit(p, info, nil)
 		}
 	}
 }

@@ -20,13 +20,17 @@ func du(args []string, summarize, humanReadable, verbose, excludeSnapshots bool)
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 8, 8, 0, ' ', 0)
-	defer tw.Flush()
 
 	if verbose {
 		fmt.Fprintln(tw, "SIZE \tDISK_SPACE_CONSUMED_WITH_ALL_REPLICAS \tFULL_PATH_NAME")
 	}
 
 	for _, p := range expanded {
+		if summarize {
+			printDUSummary(tw, client, p, humanReadable, excludeSnapshots)
+			continue
+		}
+
 		info, err := client.Stat(p)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -36,7 +40,7 @@ func du(args []string, summarize, humanReadable, verbose, excludeSnapshots bool)
 
 		// Hadoop's du only expands one level of a directory unless -s is
 		// given. Each row is the child's full recursive size.
-		if !summarize && info.IsDir() {
+		if info.IsDir() {
 			children, err := client.ReadDir(p)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
@@ -45,13 +49,31 @@ func du(args []string, summarize, humanReadable, verbose, excludeSnapshots bool)
 			}
 
 			for _, child := range children {
-				printDUSummary(tw, client, path.Join(p, child.Name()), humanReadable, excludeSnapshots)
+				childPath := path.Join(p, child.Name())
+				// Regular replicated files already carry size and replication
+				// in ReadDir's FileInfo; avoid 1 GetContentSummary RPC per file.
+				if !child.IsDir() && !excludeSnapshots {
+					if hfi, ok := child.(*hdfs.FileInfo); ok && !hfi.IsErasureCoded() {
+						length := hfi.Size()
+						spaceConsumed := length * int64(hfi.Replication())
+						fmt.Fprintf(tw, "%s \t%s \t%s\n",
+							formatDUSize(length, humanReadable),
+							formatDUSize(spaceConsumed, humanReadable),
+							childPath)
+						continue
+					}
+				}
+				printDUSummary(tw, client, childPath, humanReadable, excludeSnapshots)
 			}
 
 			continue
 		}
 
 		printDUSummary(tw, client, p, humanReadable, excludeSnapshots)
+	}
+
+	if err := tw.Flush(); err != nil {
+		fatal(err)
 	}
 }
 
@@ -78,6 +100,9 @@ func printDUSummary(tw *tabwriter.Writer, client *hdfs.Client, p string, humanRe
 
 func formatDUSize(size int64, humanReadable bool) string {
 	if humanReadable {
+		if size < 0 {
+			size = 0
+		}
 		return formatBytes(uint64(size))
 	}
 

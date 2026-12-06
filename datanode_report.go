@@ -1,7 +1,8 @@
 package hdfs
 
 import (
-	"fmt"
+	"net"
+	"strconv"
 	"time"
 
 	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
@@ -65,7 +66,7 @@ type DatanodeInfo struct {
 
 // Address returns the datanode's data transfer address, in host:port form.
 func (d DatanodeInfo) Address() string {
-	return fmt.Sprintf("%s:%d", d.IPAddress, d.XferPort)
+	return net.JoinHostPort(d.IPAddress, strconv.FormatUint(uint64(d.XferPort), 10))
 }
 
 // DecommissionStatus returns the human readable decommission state used by
@@ -117,7 +118,7 @@ func (d DatanodeInfo) CacheUsedPercent() float64 {
 // CacheRemainingPercent returns the fraction of the datanode's cache
 // remaining.
 func (d DatanodeInfo) CacheRemainingPercent() float64 {
-	if d.CacheCapacity == 0 {
+	if d.CacheCapacity == 0 || d.CacheUsed >= d.CacheCapacity {
 		return 0
 	}
 

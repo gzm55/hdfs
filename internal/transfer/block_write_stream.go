@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"math"
 	"sync"
 	"time"
 
@@ -65,6 +64,7 @@ type blockWriteStream struct {
 	ackMu          sync.Mutex
 	ackError       error
 	acksDone       chan struct{}
+	ackNotify      chan struct{}
 	lastAckedSeqno int
 
 	// unacked holds packets that have been written but not yet acknowledged
@@ -75,8 +75,11 @@ type blockWriteStream struct {
 	unacked     []outboundPacket
 	ackedOffset int64
 
-	heartbeats chan struct{}
-	writeLock  sync.Mutex
+	heartbeats     chan struct{}
+	heartbeatsDone chan struct{}
+	writeLock      sync.Mutex
+	wireBuf        []byte
+	headerProto    hdfs.PacketHeaderProto
 
 	// stopped is guarded by writeLock. It makes the shutdown path idempotent so
 	// finish() and abort() can never close the same channel twice.
@@ -107,16 +110,23 @@ var ErrInvalidSeqno = errors.New("invalid ack sequence number")
 
 func newBlockWriteStream(conn io.ReadWriter, offset int64) *blockWriteStream {
 	s := &blockWriteStream{
-		conn:       conn,
-		offset:     offset,
-		seqno:      1,
-		packets:    make(chan int, maxPacketsInQueue),
-		acksDone:   make(chan struct{}),
-		heartbeats: make(chan struct{}),
+		conn:             conn,
+		offset:           offset,
+		lastSyncedOffset: offset,
+		ackedOffset:      offset,
+		seqno:            1,
+		packets:          make(chan int, maxPacketsInQueue),
+		acksDone:         make(chan struct{}),
+		ackNotify:        make(chan struct{}),
+		heartbeats:       make(chan struct{}),
+		heartbeatsDone:   make(chan struct{}),
 	}
 
 	// Send idle heartbeats every 30 seconds.
-	go s.writeHeartbeats()
+	go func() {
+		s.writeHeartbeats()
+		close(s.heartbeatsDone)
+	}()
 
 	// Ack packets in the background.
 	go func() {
@@ -128,16 +138,20 @@ func newBlockWriteStream(conn io.ReadWriter, offset int64) *blockWriteStream {
 }
 
 func (s *blockWriteStream) Write(b []byte) (int, error) {
+	s.writeLock.Lock()
 	if s.closed {
+		s.writeLock.Unlock()
 		return 0, io.ErrClosedPipe
 	}
 
 	if err := s.getAckError(); err != nil {
+		s.writeLock.Unlock()
 		return 0, err
 	}
 
 	n, _ := s.buf.Write(b)
-	err := s.flush(false)
+	err := s.flushLocked(false)
+	s.writeLock.Unlock()
 	return n, err
 }
 
@@ -151,6 +165,13 @@ func (s *blockWriteStream) replay(unacked []outboundPacket, buf []byte, ackedOff
 	s.writeLock.Lock()
 	defer s.writeLock.Unlock()
 
+	if s.stopped {
+		if err := s.getAckError(); err != nil {
+			return err
+		}
+		return io.ErrClosedPipe
+	}
+
 	s.offset = ackedOffset
 	s.lastSyncedOffset = ackedOffset
 
@@ -158,6 +179,7 @@ func (s *blockWriteStream) replay(unacked []outboundPacket, buf []byte, ackedOff
 	// send fails midway, the packets that were never written stay in the
 	// unacked queue for a later recovery attempt.
 	s.ackMu.Lock()
+	s.ackedOffset = ackedOffset
 	s.unacked = append(s.unacked, unacked...)
 	s.ackMu.Unlock()
 
@@ -201,16 +223,18 @@ func (s *blockWriteStream) recoverySnapshot() (buf []byte, unacked []outboundPac
 // finish flushes the rest of the buffered bytes, and then sends a final empty
 // packet signifying the end of the block.
 func (s *blockWriteStream) finish() error {
+	s.writeLock.Lock()
 	if s.closed {
+		s.writeLock.Unlock()
 		// abort() (or a previous finish) already tore the stream down.
 		return s.getAckError()
 	}
 
 	var writeErr error
 	if s.getAckError() == nil {
-		if err := s.flush(true); err != nil {
+		if err := s.flushLocked(true); err != nil {
 			writeErr = err
-		} else {
+		} else if !s.stopped {
 			// The last packet has no data; it's just a marker that the block is
 			// finished.
 			lastPacket := outboundPacket{
@@ -221,20 +245,17 @@ func (s *blockWriteStream) finish() error {
 				data:      []byte{},
 			}
 
-			// Guard the send against a concurrent abort so we never write to a
-			// closed packets channel.
-			s.writeLock.Lock()
-			if !s.stopped {
-				s.packets <- lastPacket.seqno
-				if err := s.writePacket(lastPacket); err != nil {
-					writeErr = err
-				}
+			s.packets <- lastPacket.seqno
+			if err := s.writePacket(lastPacket); err != nil {
+				writeErr = err
 			}
-			s.writeLock.Unlock()
 		}
 	}
+	s.writeLock.Unlock()
 
-	if err := s.shutdown(false); err != nil {
+	// If writing failed, close the connection so ackPackets cannot hang
+	// waiting for an ack to a packet that was never delivered.
+	if err := s.shutdown(writeErr != nil); err != nil {
 		return err
 	}
 
@@ -253,27 +274,27 @@ func (s *blockWriteStream) abort(err error) error {
 }
 
 // shutdown stops the heartbeat goroutine, optionally closes the connection,
-// closes the packets channel and waits for the ack goroutine to exit. It is
-// idempotent and is the single place where those channels are closed.
+// closes the packets channel and waits for background goroutines to exit. It
+// is idempotent and is the single place where those channels are closed.
 func (s *blockWriteStream) shutdown(closeConn bool) error {
 	s.writeLock.Lock()
-	defer s.writeLock.Unlock()
+	if !s.stopped {
+		s.stopped = true
+		s.closed = true
 
-	if s.stopped {
-		return s.getAckError()
-	}
-	s.stopped = true
-	s.closed = true
+		close(s.heartbeats)
 
-	close(s.heartbeats)
-
-	if closeConn {
-		if c, ok := s.conn.(io.Closer); ok {
-			_ = c.Close()
+		if closeConn {
+			if c, ok := s.conn.(io.Closer); ok {
+				_ = c.Close()
+			}
 		}
-	}
 
-	close(s.packets)
+		close(s.packets)
+	}
+	s.writeLock.Unlock()
+
+	<-s.heartbeatsDone
 	<-s.acksDone
 
 	return s.getAckError()
@@ -286,7 +307,21 @@ func (s *blockWriteStream) flush(force bool) error {
 	s.writeLock.Lock()
 	defer s.writeLock.Unlock()
 
+	return s.flushLocked(force)
+}
+
+func (s *blockWriteStream) flushLocked(force bool) error {
 	for s.buf.Len() > 0 && (force || s.buf.Len() >= outboundPacketSize) {
+		if s.stopped {
+			if err := s.getAckError(); err != nil {
+				return err
+			}
+			return io.ErrClosedPipe
+		}
+		if err := s.getAckError(); err != nil {
+			return err
+		}
+
 		packet := s.makePacket()
 
 		// Queue the packet for the ack reader before sending it: if the send
@@ -319,7 +354,9 @@ func (s *blockWriteStream) flush(force bool) error {
 // It then blocks until the entire pipeline has acknowledged, so that all data
 // written so far is guaranteed visible (and durable) when it returns.
 func (s *blockWriteStream) sync(deadline time.Time) error {
-	if s.closed {
+	s.writeLock.Lock()
+	if s.closed || s.stopped {
+		s.writeLock.Unlock()
 		// abort() or finish() already tore the stream down.
 		if err := s.getAckError(); err != nil {
 			return err
@@ -328,12 +365,15 @@ func (s *blockWriteStream) sync(deadline time.Time) error {
 		return io.ErrClosedPipe
 	}
 
-	s.writeLock.Lock()
-
 	var writeErr error
 	syncSeqno := 0
 
 	for s.buf.Len() > 0 {
+		if err := s.getAckError(); err != nil {
+			writeErr = err
+			break
+		}
+
 		packet := s.makePacket()
 		if s.buf.Len() == 0 {
 			// The last packet of this flush carries the sync flag.
@@ -378,7 +418,7 @@ func (s *blockWriteStream) sync(deadline time.Time) error {
 		writeErr = s.writePacket(packet)
 	}
 
-	s.lastSyncedOffset = s.offset
+	syncedOffset := s.offset
 	s.writeLock.Unlock()
 
 	if writeErr != nil {
@@ -391,30 +431,74 @@ func (s *blockWriteStream) sync(deadline time.Time) error {
 		return nil
 	}
 
-	return s.waitAcked(syncSeqno, deadline)
+	if err := s.waitAcked(syncSeqno, deadline); err != nil {
+		return err
+	}
+
+	s.writeLock.Lock()
+	if syncedOffset > s.lastSyncedOffset {
+		s.lastSyncedOffset = syncedOffset
+	}
+	s.writeLock.Unlock()
+
+	return nil
 }
 
 // waitAcked blocks until the pipeline has acknowledged the given packet
 // seqno, the deadline passes, or an ack error occurs.
 func (s *blockWriteStream) waitAcked(seqno int, deadline time.Time) error {
-	for {
-		if err := s.getAckError(); err != nil {
-			return err
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	if !deadline.IsZero() {
+		d := time.Until(deadline)
+		if d <= 0 {
+			s.ackMu.Lock()
+			acked := s.lastAckedSeqno
+			err := s.ackError
+			s.ackMu.Unlock()
+			if err != nil {
+				return err
+			}
+			if acked >= seqno {
+				return nil
+			}
+			return fmt.Errorf("timed out waiting for ack of packet %d (last acked: %d)", seqno, acked)
 		}
+		timer = time.NewTimer(d)
+		defer timer.Stop()
+		timerC = timer.C
+	}
 
+	for {
 		s.ackMu.Lock()
+		err := s.ackError
 		acked := s.lastAckedSeqno
+		if s.ackNotify == nil {
+			s.ackNotify = make(chan struct{})
+		}
+		notify := s.ackNotify
 		s.ackMu.Unlock()
 
+		if err != nil {
+			return err
+		}
 		if acked >= seqno {
 			return nil
 		}
 
-		if !deadline.IsZero() && !time.Now().Before(deadline) {
-			return fmt.Errorf("timed out waiting for ack of packet %d (last acked: %d)", seqno, acked)
+		select {
+		case <-notify:
+		case <-s.acksDone:
+			if err := s.getAckError(); err != nil {
+				return err
+			}
+			if s.getLastAckedSeqno() >= seqno {
+				return nil
+			}
+			return io.ErrClosedPipe
+		case <-timerC:
+			return fmt.Errorf("timed out waiting for ack of packet %d (last acked: %d)", seqno, s.getLastAckedSeqno())
 		}
-
-		time.Sleep(2 * time.Millisecond)
 	}
 }
 
@@ -433,25 +517,31 @@ func (s *blockWriteStream) makePacket() outboundPacket {
 		packetLength = outboundChunkSize - alignment
 	}
 
-	numChunks := int(math.Ceil(float64(packetLength) / float64(outboundChunkSize)))
+	numChunks := (packetLength + outboundChunkSize - 1) / outboundChunkSize
+
+	// Copy out of s.buf into an owned slice so subsequent Writes into s.buf
+	// cannot overwrite the data of an unacknowledged packet retained for
+	// pipeline recovery.
+	data := make([]byte, packetLength)
+	copy(data, s.buf.Next(packetLength))
+
 	packet := outboundPacket{
 		seqno:     s.seqno,
 		offset:    s.offset,
 		last:      false,
 		checksums: make([]byte, numChunks*4),
-		data:      s.buf.Next(packetLength),
+		data:      data,
 	}
 
 	// Fill in the checksum for each chunk of data.
-	tab := crc32.MakeTable(crc32.Castagnoli)
 	for i := 0; i < numChunks; i++ {
 		chunkOff := i * outboundChunkSize
 		chunkEnd := chunkOff + outboundChunkSize
-		if chunkEnd >= len(packet.data) {
+		if chunkEnd > len(packet.data) {
 			chunkEnd = len(packet.data)
 		}
 
-		checksum := crc32.Checksum(packet.data[chunkOff:chunkEnd], tab)
+		checksum := crc32.Checksum(packet.data[chunkOff:chunkEnd], castagnoliTable)
 		binary.BigEndian.PutUint32(packet.checksums[i*4:], checksum)
 	}
 
@@ -462,12 +552,14 @@ func (s *blockWriteStream) makePacket() outboundPacket {
 // ackError if one fails.
 func (s *blockWriteStream) ackPackets() {
 	reader := bufio.NewReader(s.conn)
+	var ack hdfs.PipelineAckProto
+	var scratch []byte
 
 Acks:
 	for {
 		p, ok := <-s.packets
 		if !ok {
-			// All packets all acked.
+			// All packets are acked.
 			return
 		}
 
@@ -475,8 +567,8 @@ Acks:
 		for {
 			// If we fail to read the ack at all, that counts as a failure from the
 			// first datanode (the one we're connected to).
-			ack := &hdfs.PipelineAckProto{}
-			err := readPrefixedMessage(reader, ack)
+			ack.Reset()
+			err := readPrefixedMessageBuf(reader, &ack, &scratch)
 			if err != nil {
 				s.setAckError(err)
 				break Acks
@@ -509,9 +601,14 @@ Acks:
 		s.lastAckedSeqno = p
 		if len(s.unacked) > 0 && s.unacked[0].seqno == p {
 			acked := s.unacked[0]
+			s.unacked[0] = outboundPacket{}
 			s.unacked = s.unacked[1:]
+			if len(s.unacked) == 0 {
+				s.unacked = s.unacked[:0]
+			}
 			s.ackedOffset = acked.offset + int64(len(acked.data))
 		}
+		s.notifyAckLocked()
 		s.ackMu.Unlock()
 	}
 
@@ -522,16 +619,25 @@ Acks:
 	}
 }
 
+// notifyAckLocked wakes any goroutine blocked in waitAcked. Caller must hold
+// s.ackMu.
+func (s *blockWriteStream) notifyAckLocked() {
+	if s.ackNotify != nil {
+		close(s.ackNotify)
+		s.ackNotify = make(chan struct{})
+	}
+}
+
 // setAckError records the first ack failure. It is called from the ack
 // goroutine, so the error must be visible to writers before that goroutine
 // exits; waiting for acksDone would delay the failure until finish().
 func (s *blockWriteStream) setAckError(err error) {
 	s.ackMu.Lock()
-	defer s.ackMu.Unlock()
-
 	if s.ackError == nil {
 		s.ackError = err
+		s.notifyAckLocked()
 	}
+	s.ackMu.Unlock()
 }
 
 func (s *blockWriteStream) getAckError() error {
@@ -564,35 +670,43 @@ func (s *blockWriteStream) getLastAckedSeqno() int {
 // |  N chunks of payload data                                 |
 // +-----------------------------------------------------------+
 func (s *blockWriteStream) writePacket(p outboundPacket) error {
-	headerInfo := &hdfs.PacketHeaderProto{
-		OffsetInBlock:     proto.Int64(p.offset),
-		Seqno:             proto.Int64(int64(p.seqno)),
-		LastPacketInBlock: proto.Bool(p.last),
-		SyncBlock:         proto.Bool(p.sync),
-		DataLen:           proto.Int32(int32(len(p.data))),
+	offset := p.offset
+	seqno := int64(p.seqno)
+	last := p.last
+	syncFlag := p.sync
+	dataLen := int32(len(p.data))
+
+	s.headerProto = hdfs.PacketHeaderProto{
+		OffsetInBlock:     &offset,
+		Seqno:             &seqno,
+		LastPacketInBlock: &last,
+		SyncBlock:         &syncFlag,
+		DataLen:           &dataLen,
 	}
 
+	headerProtoLen := proto.Size(&s.headerProto)
 	// Don't ask me why this doesn't include the header proto...
 	totalLength := len(p.data) + len(p.checksums) + 4
+	wireLen := 6 + headerProtoLen + len(p.checksums) + len(p.data)
 
-	header := make([]byte, 6, 6+totalLength)
-	infoBytes, err := proto.Marshal(headerInfo)
+	if cap(s.wireBuf) < wireLen {
+		s.wireBuf = make([]byte, 6, wireLen)
+	}
+	buf := s.wireBuf[:6]
+	binary.BigEndian.PutUint32(buf[0:4], uint32(totalLength))
+	binary.BigEndian.PutUint16(buf[4:6], uint16(headerProtoLen))
+
+	var err error
+	buf, err = proto.MarshalOptions{}.MarshalAppend(buf, &s.headerProto)
 	if err != nil {
 		return err
 	}
+	buf = append(buf, p.checksums...)
+	buf = append(buf, p.data...)
+	s.wireBuf = buf
 
-	binary.BigEndian.PutUint32(header, uint32(totalLength))
-	binary.BigEndian.PutUint16(header[4:], uint16(len(infoBytes)))
-	header = append(header, infoBytes...)
-	header = append(header, p.checksums...)
-	header = append(header, p.data...)
-
-	_, err = s.conn.Write(header)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	_, err = s.conn.Write(buf)
+	return err
 }
 
 func (s *blockWriteStream) writeHeartbeats() {
@@ -603,7 +717,11 @@ func (s *blockWriteStream) writeHeartbeats() {
 		select {
 		case <-ticker.C:
 			s.writeLock.Lock()
-			s.conn.Write(heartbeatPacket)
+			if s.stopped {
+				s.writeLock.Unlock()
+				return
+			}
+			_, _ = s.conn.Write(heartbeatPacket)
 			s.writeLock.Unlock()
 		case <-s.heartbeats:
 			return

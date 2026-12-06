@@ -23,6 +23,8 @@ const (
 	macHMACLen                = 10
 	macMsgTypeLen             = 2
 	macSeqNumLen              = 4
+	minSaslFrameLen           = macHMACLen + macMsgTypeLen + macSeqNumLen
+	maxSaslFrameLen           = 64 << 20 // 64 MiB
 )
 
 var macMsgType = [2]byte{0x00, 0x01}

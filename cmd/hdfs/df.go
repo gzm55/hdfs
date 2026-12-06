@@ -23,23 +23,21 @@ func df(paths []string, humanReadable bool) {
 		fatal(err)
 	}
 
+	fs, err := client.StatFs()
+	if err != nil {
+		fatal(err)
+	}
+
+	usePercent := 0
+	if fs.Capacity > 0 {
+		usePercent = int(float64(fs.Used) * 100.0 / float64(fs.Capacity))
+	}
+
 	tw := tabwriter.NewWriter(os.Stdout, 3, 8, 0, ' ', tabwriter.AlignRight)
 	fmt.Fprintf(tw, "Filesystem \tSize \tUsed \tAvailable \t Use%% \tMounted on\n")
 
 	filesystem := filesystemName(client)
 	for _, p := range normalized {
-		fs, err := client.StatFs()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			status = 1
-			continue
-		}
-
-		usePercent := 0
-		if fs.Capacity > 0 {
-			usePercent = int(100 * fs.Used / fs.Capacity)
-		}
-
 		if humanReadable {
 			fmt.Fprintf(tw, "%s \t%s \t%s \t%s \t%d%% \t%s\n",
 				filesystem,
@@ -54,7 +52,9 @@ func df(paths []string, humanReadable bool) {
 		}
 	}
 
-	tw.Flush()
+	if err := tw.Flush(); err != nil {
+		fatal(err)
+	}
 }
 
 // filesystemName returns the filesystem URI Hadoop's df would display.

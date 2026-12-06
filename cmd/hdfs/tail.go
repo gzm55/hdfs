@@ -30,6 +30,9 @@ func tail(paths []string, numLines, numBytes int64, follow bool, sleep time.Dura
 	if err != nil {
 		fatal(err)
 	}
+	if len(expanded) != 1 {
+		fatal("tail -f takes exactly one file")
+	}
 
 	p := expanded[0]
 	if sleep <= 0 {
@@ -45,22 +48,22 @@ func tail(paths []string, numLines, numBytes int64, follow bool, sleep time.Dura
 		fatal(&os.PathError{"open", p, errors.New("file is a directory")})
 	}
 
+	offset := file.Stat().Size()
 	if numLines != -1 {
 		tailLines(file, numLines)
-	} else {
-		offset := file.Stat().Size() - numBytes
-		if offset < 0 {
-			offset = 0
+	} else if numBytes > 0 {
+		start := offset - numBytes
+		if start < 0 {
+			start = 0
 		}
-		io.Copy(os.Stdout, io.NewSectionReader(file, offset, numBytes))
+		if _, err := io.Copy(os.Stdout, io.NewSectionReader(file, start, numBytes)); err != nil {
+			file.Close()
+			fatal(err)
+		}
 	}
-	file.Close()
-
-	info, err := client.Stat(p)
-	if err != nil {
+	if err := file.Close(); err != nil {
 		fatal(err)
 	}
-	offset := info.Size()
 
 	for {
 		time.Sleep(sleep)
