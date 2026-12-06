@@ -18,6 +18,18 @@ func rmdir(args []string, ignoreNonEmpty bool) {
 	}
 
 	for _, p := range expanded {
+		info, err := client.Stat(p)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+			continue
+		}
+		if !info.IsDir() {
+			fmt.Fprintln(os.Stderr, &os.PathError{Op: "rmdir", Path: p, Err: errors.New("not a directory")})
+			status = 1
+			continue
+		}
+
 		err = client.Remove(p)
 		if err != nil {
 			if ignoreNonEmpty && errors.Is(err, syscall.ENOTEMPTY) {

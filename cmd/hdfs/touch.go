@@ -38,6 +38,7 @@ func touch(paths []string, opts touchOptions) {
 	}
 
 	for _, p := range paths {
+		p = resolvePath(client, p)
 		if hasGlob(p) {
 			fatal(&os.PathError{"touch", p, os.ErrNotExist})
 		}
@@ -65,12 +66,14 @@ func touch(paths []string, opts touchOptions) {
 			fatal(err)
 		}
 
-		// If a timestamp or an explicit -a/-m was given, apply it now. With
-		// neither flag, creation already set both times to now.
-		atime, mtime := touchTimes(opts, timestamp)
-		if atime != nil || mtime != nil {
-			if err := client.ChtimesPartial(p, atime, mtime); err != nil {
-				fatal(err)
+		// If an explicit timestamp was given, apply it now. Otherwise creation
+		// already set both times to now.
+		if !timestamp.IsZero() {
+			atime, mtime := touchTimes(opts, timestamp)
+			if atime != nil || mtime != nil {
+				if err := client.ChtimesPartial(p, atime, mtime); err != nil {
+					fatal(err)
+				}
 			}
 		}
 	}

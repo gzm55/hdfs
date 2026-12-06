@@ -90,11 +90,12 @@ func (t *trashPolicy) moveToTrash(p string) (bool, error) {
 	}
 
 	qpath := path.Clean(p)
-	if strings.HasPrefix(qpath, t.root) {
+	if qpath == t.root || strings.HasPrefix(qpath, t.root+"/") {
 		return false, nil
 	}
 
-	if strings.HasPrefix(path.Dir(t.root), qpath) {
+	home := path.Dir(t.root)
+	if qpath == "/" || home == qpath || strings.HasPrefix(home, qpath+"/") {
 		return false, fmt.Errorf("Cannot move %q to the trash, as it contains the trash", p)
 	}
 
@@ -126,7 +127,7 @@ func (t *trashPolicy) moveToTrash(p string) (bool, error) {
 		// If the destination already exists, Hadoop appends the current time
 		// in milliseconds until it finds a free name.
 		original := trashPath
-		for {
+		for retries := 0; ; retries++ {
 			_, statErr := t.client.Stat(trashPath)
 			if os.IsNotExist(statErr) {
 				break
@@ -134,7 +135,12 @@ func (t *trashPolicy) moveToTrash(p string) (bool, error) {
 				lastErr = statErr
 				break
 			}
+			if retries >= 1000 {
+				lastErr = fmt.Errorf("too many trash name collisions for %s", original)
+				break
+			}
 
+			time.Sleep(time.Millisecond)
 			trashPath = original + strconv.FormatInt(time.Now().UnixMilli(), 10)
 		}
 		if lastErr != nil {
@@ -216,12 +222,20 @@ func (t *trashPolicy) deleteCheckpoints(immediate bool) error {
 }
 
 func parseCheckpointTime(name string) (time.Time, bool) {
+	// Strip optional collision suffix "-N" added by createCheckpoint.
+	base := name
+	if idx := strings.LastIndexByte(name, '-'); idx > 0 {
+		if _, err := strconv.Atoi(name[idx+1:]); err == nil {
+			base = name[:idx]
+		}
+	}
+
 	for _, layout := range []string{checkpointFormat, legacyCheckpointFormat} {
-		if len(name) != len(layout) {
+		if len(base) != len(layout) {
 			continue
 		}
 
-		parsed, err := time.ParseInLocation(layout, name, time.Local)
+		parsed, err := time.ParseInLocation(layout, base, time.Local)
 		if err == nil {
 			return parsed, true
 		}
@@ -244,7 +258,7 @@ func expunge(immediate bool) {
 		fatal(err)
 	}
 
-	policy, err := newTrashPolicy(client, conf, false)
+	policy, err := newTrashPolicy(client, conf, true)
 	if err != nil {
 		fatal(err)
 	}
@@ -267,15 +281,15 @@ func expunge(immediate bool) {
 	}
 }
 
+var stdinReader = bufio.NewReader(os.Stdin)
+
 // confirmPrompt prints a yes/no prompt and reads the answer, mirroring
 // ToolRunner.confirmPrompt.
 func confirmPrompt(prompt string) bool {
-	reader := bufio.NewReader(os.Stdin)
-
 	for {
 		fmt.Fprintf(os.Stderr, "%s (Y or N) ", prompt)
 
-		line, err := reader.ReadString('\n')
+		line, err := stdinReader.ReadString('\n')
 		if err != nil && line == "" {
 			return false
 		}

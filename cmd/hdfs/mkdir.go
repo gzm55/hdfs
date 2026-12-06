@@ -20,6 +20,7 @@ func mkdir(paths []string, all bool) {
 	}
 
 	for _, p := range paths {
+		p = resolvePath(client, p)
 		if hasGlob(p) {
 			fatal(&os.PathError{"mkdir", p, os.ErrNotExist})
 		}
@@ -31,7 +32,7 @@ func mkdir(paths []string, all bool) {
 			err = client.Mkdir(p, mode)
 		}
 
-		if err != nil && !(all && os.IsExist(err)) {
+		if err != nil {
 			fatal(err)
 		}
 	}

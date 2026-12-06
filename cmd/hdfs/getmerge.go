@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"io"
 	"os"
 	"path"
@@ -60,30 +61,40 @@ func getmerge(args []string, addNewlines, skipEmpty bool) {
 	if err != nil {
 		fatal(err)
 	}
-	defer local.Close()
 
+	bw := bufio.NewWriterSize(local, copyBufSize)
+	buf := make([]byte, copyBufSize)
 	for _, file := range files {
-		if err := mergeFile(client, local, file, addNewlines, skipEmpty); err != nil {
+		if err := mergeFile(client, bw, file, addNewlines, skipEmpty, buf); err != nil {
+			_ = local.Close()
+			_ = os.Remove(dest)
 			fatal(err)
 		}
 	}
+
+	if err := bw.Flush(); err != nil {
+		_ = local.Close()
+		_ = os.Remove(dest)
+		fatal(err)
+	}
+	if err := local.Close(); err != nil {
+		fatal(err)
+	}
 }
 
-func mergeFile(client *hdfs.Client, out io.Writer, name string, addNewlines, skipEmpty bool) error {
+func mergeFile(client *hdfs.Client, out io.Writer, name string, addNewlines, skipEmpty bool, buf []byte) error {
 	reader, err := client.Open(name)
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
 
-	size := reader.Stat().Size()
-	if size > 0 {
-		if _, err := io.Copy(out, reader); err != nil {
-			return err
-		}
+	n, err := io.CopyBuffer(out, reader, buf)
+	if err != nil {
+		return err
 	}
 
-	if addNewlines && (size > 0 || !skipEmpty) {
+	if addNewlines && (n > 0 || !skipEmpty) {
 		if _, err := io.WriteString(out, "\n"); err != nil {
 			return err
 		}

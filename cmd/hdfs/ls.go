@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"sort"
@@ -91,70 +91,86 @@ func ls(paths []string, opts lsOptions) {
 	// The target is a directory; print its contents instead of the directory
 	// entry itself. Even recursive ls on a single directory still just prints the
 	// toplevel first, without a leading "/foo/bar:".
-	skipTopLevel := false
-	if len(files) == 0 && len(dirs) == 1 {
-		printDir(client, dirs[0], opts)
-		skipTopLevel = true
-	}
+	printedAny := false
+	if len(files) > 0 {
+		printedAny = true
+		if opts.long {
+			tw := lsTabWriter()
+			for _, entry := range sortEntries(opts, makeEntries(files, fileInfos)...) {
+				printLong(tw, entry.name, entry.info, opts)
+			}
 
-	if opts.long {
-		tw := lsTabWriter()
-		for _, entry := range sortEntries(opts, makeEntries(files, fileInfos)...) {
-			printLong(tw, entry.name, entry.info, opts)
+			if err := tw.Flush(); err != nil {
+				fatal(err)
+			}
+		} else {
+			bw := bufio.NewWriter(os.Stdout)
+			for _, entry := range sortEntries(opts, makeEntries(files, fileInfos)...) {
+				fmt.Fprintln(bw, displayName(entry.name, opts))
+			}
+			if err := bw.Flush(); err != nil {
+				fatal(err)
+			}
 		}
-
-		tw.Flush()
-	} else {
-		for _, entry := range sortEntries(opts, makeEntries(files, fileInfos)...) {
-			fmt.Println(displayName(entry.name, opts))
-		}
 	}
 
-	// Add all nested directories for the recursive case. These are printed as
-	// "siblings".
-	if recursive {
-		var nestedDirs []string
-		for _, dir := range dirs {
-			client.Walk(dir, func(path string, info os.FileInfo, err error) error {
-				if err != nil {
-					return err
-				}
-
-				if info.IsDir() {
-					nestedDirs = append(nestedDirs, path)
-				}
-
-				return nil
-			})
-		}
-
-		dirs = nestedDirs
-	}
-
-	if skipTopLevel && len(dirs) > 0 {
-		dirs = dirs[1:]
-	}
-
-	for i, dir := range dirs {
-		if i > 0 || len(files) > 0 || skipTopLevel {
+	// Stream directory listings (including recursive DFS) in a single pass
+	// without re-walking or re-reading every directory twice.
+	singleTopDir := len(files) == 0 && len(dirs) == 1
+	var walkDir func(dir string, omitHeader bool)
+	walkDir = func(dir string, omitHeader bool) {
+		if printedAny {
 			fmt.Println()
 		}
+		if !omitHeader {
+			fmt.Printf("%s:\n", displayName(dir, opts))
+		}
+		printedAny = true
 
-		fmt.Printf("%s:\n", displayName(dir, opts))
-		printDir(client, dir, opts)
+		entries := printDir(client, dir, opts)
+		if !recursive {
+			return
+		}
+
+		// Collect child subdirectories in lexical order (matching Walk).
+		var subdirs []string
+		for _, entry := range entries {
+			if entry.name == "." || entry.name == ".." {
+				continue
+			}
+			if entry.info.IsDir() {
+				subdirs = append(subdirs, entry.name)
+			}
+		}
+		sort.Strings(subdirs)
+		for _, sub := range subdirs {
+			walkDir(path.Join(dir, sub), false)
+		}
+	}
+
+	for _, dir := range dirs {
+		walkDir(dir, singleTopDir)
+		singleTopDir = false
 	}
 }
 
 // lsPaths implements -C: print fully qualified paths, without the long
 // format or directory headers.
 func lsPaths(client *hdfs.Client, dirs, files []string, recursive bool, opts lsOptions) {
+	bw := bufio.NewWriter(os.Stdout)
+	defer func() {
+		if err := bw.Flush(); err != nil {
+			fatal(err)
+		}
+	}()
+
 	for _, p := range files {
-		fmt.Println(displayName(p, opts))
+		fmt.Fprintln(bw, displayName(p, opts))
 	}
 
 	for _, dir := range dirs {
 		if recursive {
-			client.Walk(dir, func(p string, info os.FileInfo, err error) error {
+			err := client.Walk(dir, func(p string, info os.FileInfo, err error) error {
 				if err != nil {
 					fmt.Fprintln(os.Stderr, err)
 					status = 1
@@ -167,21 +183,28 @@ func lsPaths(client *hdfs.Client, dirs, files []string, recursive bool, opts lsO
 					return nil
 				}
 
-				fmt.Println(displayName(p, opts))
+				fmt.Fprintln(bw, displayName(p, opts))
 				return nil
 			})
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				status = 1
+			}
 			continue
 		}
 
-		entries, err := readDirEntries(client, dir, false)
+		entries, err := readDirEntries(client, dir, opts.all)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			status = 1
 			continue
 		}
 
-		for _, entry := range entries {
-			fmt.Println(displayName(path.Join(dir, entry.name), opts))
+		for _, entry := range sortEntries(opts, entries...) {
+			if entry.name == "." || entry.name == ".." {
+				continue
+			}
+			fmt.Fprintln(bw, displayName(path.Join(dir, entry.name), opts))
 		}
 	}
 }
@@ -216,7 +239,7 @@ func sortEntries(opts lsOptions, entries ...lsEntry) []lsEntry {
 	if opts.timeMode == lsTimeAccess {
 		accessTimeUnavailable = true
 		for _, entry := range entries {
-			if at, ok := accessTime(entry); ok && !at.IsZero() {
+			if at, ok := accessTime(entry); ok && isValidTime(at) {
 				accessTimeUnavailable = false
 				break
 			}
@@ -270,6 +293,12 @@ func compareEntries(a, b lsEntry, opts lsOptions, accessTimeUnavailable bool) in
 	}
 }
 
+// isValidTime reports whether t is set (neither Go's zero time nor Unix epoch
+// 0, which HDFS returns for directories and when access-time tracking is off).
+func isValidTime(t time.Time) bool {
+	return !t.IsZero() && t.UnixMilli() != 0
+}
+
 func accessTime(entry lsEntry) (time.Time, bool) {
 	if fi, ok := entry.info.(interface{ AccessTime() time.Time }); ok {
 		return fi.AccessTime(), true
@@ -280,7 +309,7 @@ func accessTime(entry lsEntry) (time.Time, bool) {
 
 func entryTime(entry lsEntry, timeMode lsTimeMode) time.Time {
 	if timeMode == lsTimeAccess {
-		if at, ok := accessTime(entry); ok {
+		if at, ok := accessTime(entry); ok && isValidTime(at) {
 			return at
 		}
 	}
@@ -289,28 +318,18 @@ func entryTime(entry lsEntry, timeMode lsTimeMode) time.Time {
 }
 
 func readDirEntries(client *hdfs.Client, dir string, all bool) ([]lsEntry, error) {
-	dirReader, err := client.Open(dir)
+	files, err := client.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	defer dirReader.Close()
 
-	var entries []lsEntry
-	for partial := []os.FileInfo(nil); ; {
-		partial, err = dirReader.Readdir(100)
-		for _, file := range partial {
-			if !all && strings.HasPrefix(file.Name(), ".") {
-				continue
-			}
-
-			entries = append(entries, lsEntry{name: file.Name(), info: file})
+	entries := make([]lsEntry, 0, len(files)+2)
+	for _, file := range files {
+		if !all && strings.HasPrefix(file.Name(), ".") {
+			continue
 		}
 
-		if err == io.EOF {
-			break
-		} else if err != nil {
-			return nil, err
-		}
+		entries = append(entries, lsEntry{name: file.Name(), info: file})
 	}
 
 	if all {
@@ -333,7 +352,7 @@ func readDirEntries(client *hdfs.Client, dir string, all bool) ([]lsEntry, error
 	return entries, nil
 }
 
-func printDir(client *hdfs.Client, dir string, opts lsOptions) {
+func printDir(client *hdfs.Client, dir string, opts lsOptions) []lsEntry {
 	entries, err := readDirEntries(client, dir, opts.all)
 	if err != nil {
 		fatal(err)
@@ -341,24 +360,30 @@ func printDir(client *hdfs.Client, dir string, opts lsOptions) {
 
 	entries = sortEntries(opts, entries...)
 
-	var tw *tabwriter.Writer
 	if opts.long {
-		tw = lsTabWriter()
-		defer tw.Flush()
-	}
-
-	for _, entry := range entries {
-		if opts.long {
+		tw := lsTabWriter()
+		for _, entry := range entries {
 			printLong(tw, entry.name, entry.info, opts)
-		} else {
-			fmt.Println(displayName(entry.name, opts))
+		}
+		if err := tw.Flush(); err != nil {
+			fatal(err)
+		}
+	} else {
+		bw := bufio.NewWriter(os.Stdout)
+		for _, entry := range entries {
+			fmt.Fprintln(bw, displayName(entry.name, opts))
+		}
+		if err := bw.Flush(); err != nil {
+			fatal(err)
 		}
 	}
+
+	return entries
 }
 
 func printLong(tw *tabwriter.Writer, name string, info os.FileInfo, opts lsOptions) {
 	fi := info.(*hdfs.FileInfo)
-	mode := fi.Mode().String()
+	mode := formatPOSIXMode(fi.Mode())
 	if fi.HasAcl() {
 		mode += "+"
 	} else {
@@ -375,7 +400,11 @@ func printLong(tw *tabwriter.Writer, name string, info os.FileInfo, opts lsOptio
 	group := fi.OwnerGroup()
 	size := strconv.FormatInt(fi.Size(), 10)
 	if opts.humanReadable {
-		size = formatBytes(uint64(fi.Size()))
+		s := fi.Size()
+		if s < 0 {
+			s = 0
+		}
+		size = formatBytes(uint64(s))
 	}
 
 	modtime := entryTime(lsEntry{name: name, info: fi}, opts.timeMode)

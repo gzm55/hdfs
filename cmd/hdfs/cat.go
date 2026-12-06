@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,39 +11,59 @@ import (
 	"github.com/colinmarc/hdfs/v2"
 )
 
-const tailSearchSize int64 = 16384
+const tailSearchSize int64 = 65536
+const copyBufSize = 256 * 1024
 
 func cat(paths []string, ignoreCrc bool) {
+	if len(paths) == 0 {
+		fatalWithUsage()
+	}
+
 	expanded, client, err := getClientAndExpandedPaths(paths)
 	if err != nil {
 		fatal(err)
 	}
 
-	readers := make([]io.Reader, 0, len(expanded))
+	buf := make([]byte, copyBufSize)
 	for _, p := range expanded {
 		file, err := client.OpenWithOptions(p, hdfs.FileReaderOptions{
 			SkipChecksum: ignoreCrc,
 		})
 		if err != nil {
 			fatal(err)
-		} else if file.Stat().IsDir() {
+		}
+		if file.Stat().IsDir() {
+			file.Close()
 			fatal(&os.PathError{"cat", p, errors.New("file is a directory")})
 		}
 
-		readers = append(readers, file)
-	}
-
-	_, err = io.Copy(os.Stdout, io.MultiReader(readers...))
-	if err != nil {
-		fatal(err)
+		_, copyErr := io.CopyBuffer(os.Stdout, file, buf)
+		closeErr := file.Close()
+		if copyErr != nil {
+			fatal(copyErr)
+		}
+		if closeErr != nil {
+			fatal(closeErr)
+		}
 	}
 }
 
 func printSection(paths []string, numLines, numBytes int64, fromEnd bool) {
+	if len(paths) == 0 {
+		fatalWithUsage()
+	}
+
 	if numLines != -1 && numBytes != -1 {
 		fatal("You can't specify both -n and -c.")
 	} else if numLines == -1 && numBytes == -1 {
 		numLines = 10
+	}
+
+	if numLines < -1 {
+		fatal(fmt.Sprintf("invalid number of lines: %d", numLines))
+	}
+	if numBytes < -1 {
+		fatal(fmt.Sprintf("invalid number of bytes: %d", numBytes))
 	}
 
 	expanded, client, err := getClientAndExpandedPaths(paths)
@@ -50,10 +71,12 @@ func printSection(paths []string, numLines, numBytes int64, fromEnd bool) {
 		fatal(err)
 	}
 
+	buf := make([]byte, copyBufSize)
 	for _, p := range expanded {
 		file, err := client.Open(p)
 		if err != nil || file.Stat().IsDir() {
 			if err == nil && file.Stat().IsDir() {
+				file.Close()
 				err = &os.PathError{"open", p, errors.New("file is a directory")}
 			}
 
@@ -72,95 +95,122 @@ func printSection(paths []string, numLines, numBytes int64, fromEnd bool) {
 			} else {
 				headLines(file, numLines)
 			}
-		} else {
+		} else if numBytes > 0 {
 			var offset int64
 			if fromEnd {
 				offset = file.Stat().Size() - numBytes
+				if offset < 0 {
+					offset = 0
+				}
 			}
 
 			reader := io.NewSectionReader(file, offset, numBytes)
-			io.Copy(os.Stdout, reader)
+			if _, err := io.CopyBuffer(os.Stdout, reader, buf); err != nil {
+				file.Close()
+				fatal(err)
+			}
+		}
+
+		if err := file.Close(); err != nil {
+			fatal(err)
 		}
 	}
 }
 
 func headLines(file *hdfs.FileReader, numLines int64) {
-	reader := bufio.NewReader(file)
-
-	var newlines, offset int64
-	for newlines < numLines {
-		b, err := reader.ReadByte()
-		if err == io.EOF {
-			offset = -1
-			break
-		} else if err != nil {
-			fatal(err)
-		}
-
-		if b == '\n' {
-			newlines++
-		}
-
-		offset++
+	if numLines <= 0 {
+		return
 	}
 
-	_, err := file.Seek(0, 0)
-	if err != nil {
+	reader := bufio.NewReaderSize(file, 64*1024)
+	writer := bufio.NewWriterSize(os.Stdout, 64*1024)
+
+	var newlines int64
+	for newlines < numLines {
+		chunk, err := reader.ReadSlice('\n')
+		if len(chunk) > 0 {
+			if _, werr := writer.Write(chunk); werr != nil {
+				fatal(werr)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err == nil {
+			newlines++
+			continue
+		}
+		if err == io.EOF {
+			break
+		}
 		fatal(err)
 	}
 
-	if offset < 0 {
-		io.Copy(os.Stdout, file)
-	} else {
-		io.CopyN(os.Stdout, file, offset)
+	if err := writer.Flush(); err != nil {
+		fatal(err)
 	}
 }
 
 func tailLines(file *hdfs.FileReader, numLines int64) {
+	if numLines <= 0 {
+		return
+	}
+
 	fileSize := file.Stat().Size()
-	searchPoint := file.Stat().Size() - tailSearchSize
-	if searchPoint < 0 {
-		searchPoint = 0
-	}
-	readSize := tailSearchSize
-	if readSize > fileSize {
-		readSize = fileSize
+	if fileSize == 0 {
+		return
 	}
 
-	var printOffset int64
-	for searchPoint >= 0 {
-		section := bufio.NewReader(io.NewSectionReader(file, searchPoint, readSize))
-		off := searchPoint
-		newlines := make([]int64, 0, tailSearchSize/64)
+	buf := make([]byte, tailSearchSize)
+	printOffset := int64(0)
+	remaining := numLines
 
-		b, err := section.ReadByte()
-		for err == nil {
-			if b == '\n' && (off+1 != fileSize) {
-				newlines = append(newlines, off)
-			}
-
-			off++
-			b, err = section.ReadByte()
+	for end := fileSize; end > 0; {
+		start := end - tailSearchSize
+		if start < 0 {
+			start = 0
 		}
-
+		chunkLen := int(end - start)
+		n, err := file.ReadAt(buf[:chunkLen], start)
 		if err != nil && err != io.EOF {
 			fatal(err)
 		}
 
-		foundNewlines := int64(len(newlines))
-		if foundNewlines >= numLines {
-			printOffset = newlines[foundNewlines-numLines] + 1
-			break
+		chunk := buf[:n]
+		// Ignore a trailing newline at the very end of the file so `-n 1`
+		// prints the final line rather than an empty string.
+		scanEnd := len(chunk)
+		if end == fileSize && scanEnd > 0 && chunk[scanEnd-1] == '\n' {
+			scanEnd--
 		}
 
-		numLines -= foundNewlines
-		searchPoint -= tailSearchSize
+		found := false
+		for scanEnd > 0 {
+			idx := bytes.LastIndexByte(chunk[:scanEnd], '\n')
+			if idx < 0 {
+				break
+			}
+			remaining--
+			if remaining == 0 {
+				printOffset = start + int64(idx) + 1
+				found = true
+				break
+			}
+			scanEnd = idx
+		}
+
+		if found {
+			break
+		}
+		end = start
 	}
 
-	_, err := file.Seek(printOffset, 0)
+	_, err := file.Seek(printOffset, io.SeekStart)
 	if err != nil {
 		fatal(err)
 	}
 
-	io.Copy(os.Stdout, file)
+	if _, err := io.CopyBuffer(os.Stdout, file, buf); err != nil {
+		fatal(err)
+	}
 }

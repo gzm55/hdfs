@@ -215,29 +215,30 @@ Valid commands:
 )
 
 func init() {
-	lsOpts.SetUsage(printHelp)
-	rmOpts.SetUsage(printHelp)
-	mvOpts.SetUsage(printHelp)
-	touchOpts.SetUsage(printHelp)
-	chmodOpts.SetUsage(printHelp)
-	chownOpts.SetUsage(printHelp)
-	headOpts.SetUsage(printHelp)
-	tailOpts.SetUsage(printHelp)
-	duOpts.SetUsage(printHelp)
-	dfOpts.SetUsage(printHelp)
-	getOpts.SetUsage(printHelp)
-	truncateOpts.SetUsage(printHelp)
-	checksumOpts.SetUsage(printHelp)
-	testOpts.SetUsage(printHelp)
-	chgrpOpts.SetUsage(printHelp)
-	countOpts.SetUsage(printHelp)
-	cpOpts.SetUsage(printHelp)
-	putOpts.SetUsage(printHelp)
-	getfaclOpts.SetUsage(printHelp)
-	getfattrOpts.SetUsage(printHelp)
-	setfattrOpts.SetUsage(printHelp)
-	rmdirOpts.SetUsage(printHelp)
-	setrepOpts.SetUsage(printHelp)
+	lsOpts.SetUsage(printUsageOnly)
+	rmOpts.SetUsage(printUsageOnly)
+	mvOpts.SetUsage(printUsageOnly)
+	mkdirOpts.SetUsage(printUsageOnly)
+	touchOpts.SetUsage(printUsageOnly)
+	chmodOpts.SetUsage(printUsageOnly)
+	chownOpts.SetUsage(printUsageOnly)
+	headOpts.SetUsage(printUsageOnly)
+	tailOpts.SetUsage(printUsageOnly)
+	duOpts.SetUsage(printUsageOnly)
+	dfOpts.SetUsage(printUsageOnly)
+	getOpts.SetUsage(printUsageOnly)
+	truncateOpts.SetUsage(printUsageOnly)
+	checksumOpts.SetUsage(printUsageOnly)
+	testOpts.SetUsage(printUsageOnly)
+	chgrpOpts.SetUsage(printUsageOnly)
+	countOpts.SetUsage(printUsageOnly)
+	cpOpts.SetUsage(printUsageOnly)
+	putOpts.SetUsage(printUsageOnly)
+	getfaclOpts.SetUsage(printUsageOnly)
+	getfattrOpts.SetUsage(printUsageOnly)
+	setfattrOpts.SetUsage(printUsageOnly)
+	rmdirOpts.SetUsage(printUsageOnly)
+	setrepOpts.SetUsage(printUsageOnly)
 }
 
 func main() {
@@ -424,12 +425,20 @@ func main() {
 		concat(argv[1:])
 	case "lsr":
 		lsOpts.Parse(append([]string{argv[0], "-R"}, argv[1:]...))
+		timeMode := lsTimeName
+		if *lst {
+			timeMode = lsTimeModified
+		} else if *lsc {
+			timeMode = lsTimeChanged
+		} else if *lsu {
+			timeMode = lsTimeAccess
+		}
 		ls(lsOpts.Args(), lsOptions{
 			long:             *lsl,
 			all:              *lsa,
 			humanReadable:    *lsh,
 			recursive:        true,
-			timeMode:         lsTimeName,
+			timeMode:         timeMode,
 			noSort:           *lsU,
 			pathOnly:         *lsC,
 			dirsAsFiles:      *lsD,
@@ -511,6 +520,10 @@ func main() {
 	os.Exit(status)
 }
 
+func printUsageOnly() {
+	fmt.Fprintln(os.Stderr, usage)
+}
+
 func printHelp() {
 	fmt.Fprintln(os.Stderr, usage)
 	os.Exit(0)
@@ -556,7 +569,7 @@ func fatalWithUsage(msg ...interface{}) {
 }
 
 func getClient(namenode string) (*hdfs.Client, error) {
-	if namenode == "" && confOverrides["fs.defaultFS"] == "" {
+	if namenode == "" && confOverrides["fs.defaultFS"] == "" && len(confFiles) == 0 {
 		namenode = os.Getenv("HADOOP_NAMENODE")
 	}
 
@@ -578,26 +591,48 @@ func getClient(namenode string) (*hdfs.Client, error) {
 		} else {
 			options.Addresses = strings.Split(namenode, ",")
 		}
+	} else if len(options.Addresses) == 0 {
+		if envNN := os.Getenv("HADOOP_NAMENODE"); envNN != "" {
+			if nns := conf.NamenodesForNameservice(envNN); nns != nil {
+				options.Addresses = nns
+			} else {
+				options.Addresses = strings.Split(envNN, ",")
+			}
+		}
 	}
 
 	if options.Addresses == nil {
 		return nil, errors.New("Couldn't find a namenode to connect to. You should specify hdfs://<namenode>:<port> in your paths. Alternatively, set HADOOP_NAMENODE or HADOOP_CONF_DIR in your environment.")
 	}
 
-	if options.KerberosClient != nil {
-		options.KerberosClient, err = getKerberosClient()
+	tokenFile := tokenCacheFile
+	if tokenFile == "" {
+		tokenFile = os.Getenv("HADOOP_TOKEN_FILE_LOCATION")
+	}
+	if tokenFile != "" {
+		token, err := hdfs.LoadDelegationTokenFile(tokenFile)
 		if err != nil {
-			return nil, fmt.Errorf("Problem with kerberos authentication: %s", err)
+			return nil, fmt.Errorf("Problem loading delegation token file %q: %s", tokenFile, err)
 		}
-	} else {
-		options.User = os.Getenv("HADOOP_USER_NAME")
-		if options.User == "" {
-			u, err := user.Current()
-			if err != nil {
-				return nil, fmt.Errorf("Couldn't determine user: %s", err)
-			}
+		options.Token = token
+	}
 
-			options.User = u.Username
+	if options.Token == nil {
+		if options.KerberosClient != nil {
+			options.KerberosClient, err = getKerberosClient()
+			if err != nil {
+				return nil, fmt.Errorf("Problem with kerberos authentication: %s", err)
+			}
+		} else {
+			options.User = os.Getenv("HADOOP_USER_NAME")
+			if options.User == "" {
+				u, err := user.Current()
+				if err != nil {
+					return nil, fmt.Errorf("Couldn't determine user: %s", err)
+				}
+
+				options.User = u.Username
+			}
 		}
 	}
 

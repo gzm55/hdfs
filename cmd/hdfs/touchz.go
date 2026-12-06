@@ -24,6 +24,7 @@ func touchz(paths []string) {
 
 	now := time.Now()
 	for _, p := range paths {
+		p = resolvePath(client, p)
 		info, err := client.Stat(p)
 		if err == nil {
 			if info.IsDir() {

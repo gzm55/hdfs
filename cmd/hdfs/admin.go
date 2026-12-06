@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/colinmarc/hdfs/v2"
@@ -213,9 +215,12 @@ func storagepolicies(args []string) {
 
 		info, err := client.Stat(resolved)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "File/Directory does not exist: %s\n", path)
-			status = 2
-			return
+			if os.IsNotExist(err) {
+				fmt.Fprintf(os.Stderr, "File/Directory does not exist: %s\n", path)
+				status = 2
+				return
+			}
+			fatal(err)
 		}
 
 		fileInfo, ok := info.(*hdfs.FileInfo)
@@ -445,17 +450,47 @@ func printDatanodeReports(client *hdfs.Client, reportType hdfs.DatanodeReportTyp
 		fmt.Printf("%s datanodes (%d):\n\n", label, len(nodes))
 	}
 
-	for _, node := range nodes {
-		fmt.Println(formatDatanodeReport(node))
+	// Resolve PTR hostnames concurrently with a bounded pool and short timeout
+	// so large clusters without PTR records do not stall serially.
+	resolvedNames := make([]string, len(nodes))
+	if len(nodes) > 0 {
+		workers := 16
+		if len(nodes) < workers {
+			workers = len(nodes)
+		}
+		jobs := make(chan int, len(nodes))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					resolvedNames[idx] = lookupHostName(nodes[idx].Address())
+				}
+			}()
+		}
+		for i := range nodes {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Wait()
+	}
+
+	for i, node := range nodes {
+		fmt.Println(formatDatanodeReportWithName(node, resolvedNames[i]))
 		fmt.Println()
 	}
 }
 
 func formatDatanodeReport(node hdfs.DatanodeInfo) string {
+	return formatDatanodeReportWithName(node, lookupHostName(node.Address()))
+}
+
+func formatDatanodeReportWithName(node hdfs.DatanodeInfo, lookupName string) string {
 	var b strings.Builder
 
 	fmt.Fprintf(&b, "Name: %s", node.Address())
-	if lookupName := lookupHostName(node.Address()); lookupName != "" {
+	if lookupName != "" {
 		fmt.Fprintf(&b, " (%s)", lookupName)
 	}
 	b.WriteString("\n")
@@ -477,7 +512,11 @@ func formatDatanodeReport(node hdfs.DatanodeInfo) string {
 	fmt.Fprintf(&b, "DFS Remaining%%: %s\n", formatPercent(node.RemainingPercent()))
 	fmt.Fprintf(&b, "Configured Cache Capacity: %d (%s)\n", node.CacheCapacity, byteDesc(node.CacheCapacity))
 	fmt.Fprintf(&b, "Cache Used: %d (%s)\n", node.CacheUsed, byteDesc(node.CacheUsed))
-	fmt.Fprintf(&b, "Cache Remaining: %d (%s)\n", node.CacheCapacity-node.CacheUsed, byteDesc(node.CacheCapacity-node.CacheUsed))
+	var cacheRemaining uint64
+	if node.CacheCapacity > node.CacheUsed {
+		cacheRemaining = node.CacheCapacity - node.CacheUsed
+	}
+	fmt.Fprintf(&b, "Cache Remaining: %d (%s)\n", cacheRemaining, byteDesc(cacheRemaining))
 	fmt.Fprintf(&b, "Cache Used%%: %s\n", formatPercent(node.CacheUsedPercent()))
 	fmt.Fprintf(&b, "Cache Remaining%%: %s\n", formatPercent(node.CacheRemainingPercent()))
 	fmt.Fprintf(&b, "Xceivers: %d\n", node.XceiverCount)
@@ -525,7 +564,10 @@ func lookupHostName(address string) string {
 		host = address
 	}
 
-	if names, err := net.LookupAddr(host); err == nil && len(names) > 0 {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if names, err := net.DefaultResolver.LookupAddr(ctx, host); err == nil && len(names) > 0 {
 		return strings.TrimSuffix(names[0], ".")
 	}
 

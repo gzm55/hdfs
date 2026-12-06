@@ -23,8 +23,8 @@ type getOptions struct {
 // preservedLocalDir records a local directory whose attributes must be
 // restored after its children have been written.
 type preservedLocalDir struct {
-	remote string
-	local  string
+	info  os.FileInfo
+	local string
 }
 
 func get(args []string, opts getOptions) {
@@ -94,7 +94,7 @@ func get(args []string, opts getOptions) {
 				if info, err := os.Stat(fullDest); err == nil {
 					if info.IsDir() {
 						if opts.preserve {
-							preservedDirs = append(preservedDirs, preservedLocalDir{p, fullDest})
+							preservedDirs = append(preservedDirs, preservedLocalDir{fi, fullDest})
 						}
 						return nil
 					}
@@ -102,20 +102,15 @@ func get(args []string, opts getOptions) {
 					return &os.PathError{"mkdir", fullDest, os.ErrExist}
 				}
 
-				mode := os.FileMode(0755)
-				if opts.preserve {
-					mode = localMode(fi.Mode())
-				}
-
-				if err := os.Mkdir(fullDest, mode); err != nil {
-					return err
-				}
-				if err := os.Chmod(fullDest, mode); err != nil {
+				// Create writable directories initially (respecting local umask
+				// when -p is unset); with -p, exact permissions and timestamps
+				// are applied bottom-up after children are created.
+				if err := os.Mkdir(fullDest, 0755); err != nil {
 					return err
 				}
 
 				if opts.preserve {
-					preservedDirs = append(preservedDirs, preservedLocalDir{p, fullDest})
+					preservedDirs = append(preservedDirs, preservedLocalDir{fi, fullDest})
 				}
 				return nil
 			}
@@ -143,11 +138,11 @@ func get(args []string, opts getOptions) {
 	}
 
 	if opts.preserve {
-		// Children first: applying a directory's timestamps earlier would be
-		// undone by creating files inside it.
+		// Children first: applying a directory's timestamps or read-only
+		// permissions earlier would be undone or block creating children.
 		for i := len(preservedDirs) - 1; i >= 0; i-- {
 			dir := preservedDirs[i]
-			if err := preserveLocalAttrs(client, dir.remote, dir.local); err != nil {
+			if err := preserveLocalAttrs(dir.info, dir.local); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				status = 1
 			}
@@ -180,7 +175,8 @@ func getFile(client *hdfs.Client, source, dest string, fi os.FileInfo, opts getO
 		return err
 	}
 
-	_, err = io.Copy(local, reader)
+	buf := make([]byte, copyBufSize)
+	_, err = io.CopyBuffer(local, reader, buf)
 	closeErr := local.Close()
 	if err != nil {
 		os.Remove(dest)
@@ -191,7 +187,7 @@ func getFile(client *hdfs.Client, source, dest string, fi os.FileInfo, opts getO
 	}
 
 	if opts.preserve {
-		if err := preserveLocalAttrs(client, source, dest); err != nil {
+		if err := preserveLocalAttrs(fi, dest); err != nil {
 			return err
 		}
 	}
@@ -203,22 +199,17 @@ func getFile(client *hdfs.Client, source, dest string, fi os.FileInfo, opts getO
 // file. Ownership is not copied because HDFS user/group names do not map
 // reliably to local UIDs/GIDs; Hadoop itself only applies it on a best-effort
 // basis.
-func preserveLocalAttrs(client *hdfs.Client, source, dest string) error {
-	info, err := client.Stat(source)
-	if err != nil {
-		return err
-	}
-
-	if err := os.Chmod(dest, localMode(info.Mode())); err != nil {
-		return err
-	}
-
+func preserveLocalAttrs(info os.FileInfo, dest string) error {
 	atime := info.ModTime()
-	if hfi, ok := info.(*hdfs.FileInfo); ok && !hfi.AccessTime().IsZero() {
+	if hfi, ok := info.(*hdfs.FileInfo); ok && isValidTime(hfi.AccessTime()) {
 		atime = hfi.AccessTime()
 	}
 
-	return os.Chtimes(dest, atime, info.ModTime())
+	if err := os.Chtimes(dest, atime, info.ModTime()); err != nil {
+		return err
+	}
+
+	return os.Chmod(dest, localMode(info.Mode()))
 }
 
 // localMode converts an HDFS mode (including setuid/setgid/sticky) to the
