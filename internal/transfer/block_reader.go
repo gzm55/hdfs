@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"io"
 	"net"
+	"os"
 	"time"
 
 	hdfs "github.com/colinmarc/hdfs/v2/internal/protocol/hadoop_hdfs"
@@ -74,6 +75,8 @@ func (br *BlockReader) SetDeadline(t time.Time) error {
 func (br *BlockReader) Read(b []byte) (int, error) {
 	if br.closed {
 		return 0, io.ErrClosedPipe
+	} else if !br.deadline.IsZero() && !time.Now().Before(br.deadline) {
+		return 0, os.ErrDeadlineExceeded
 	} else if uint64(br.Offset) >= br.Block.GetB().GetNumBytes() {
 		br.Close()
 		return 0, io.EOF

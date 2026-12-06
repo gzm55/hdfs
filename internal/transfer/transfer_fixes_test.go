@@ -241,3 +241,26 @@ func TestNewAesConnRejectsInvalidIVLength(t *testing.T) {
 	_, err = newAesConn(client, key, key, make([]byte, 16), []byte("short"))
 	assert.Error(t, err)
 }
+
+func TestBlockReaderDeadlineEnforcedWithBufferedChunk(t *testing.T) {
+	tab := crc32.MakeTable(crc32.Castagnoli)
+	pkt := buildReadPacket(t, 0, 1, true, []byte("bar\n"), tab, 512)
+	stream := newBlockReadStream(bytes.NewReader(pkt), 512, tab, 4)
+
+	br := &BlockReader{
+		Block: &hdfs.LocatedBlockProto{
+			B: &hdfs.ExtendedBlockProto{NumBytes: proto.Uint64(4)},
+		},
+		stream: stream,
+	}
+
+	require.NoError(t, br.SetDeadline(time.Now().Add(50*time.Millisecond)))
+	buf := make([]byte, 2)
+	n, err := br.Read(buf)
+	require.NoError(t, err)
+	assert.Equal(t, "ba", string(buf[:n]))
+
+	time.Sleep(60 * time.Millisecond)
+	_, err = br.Read(buf)
+	assert.Error(t, err)
+}

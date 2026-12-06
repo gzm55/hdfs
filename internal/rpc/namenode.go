@@ -475,9 +475,7 @@ func (c *NamenodeConnection) doNamenodeHandshake() error {
 	}
 
 	if !token && !kerberos {
-		combined := make([]byte, len(rpcHeader)+len(packet))
-		copy(combined, rpcHeader)
-		copy(combined[len(rpcHeader):], packet)
+		combined := append(rpcHeader, packet...)
 		_, err = c.conn.Write(combined)
 		return err
 	}

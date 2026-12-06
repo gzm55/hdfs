@@ -490,6 +490,9 @@ func (f *FileReader) Readdir(n int) ([]os.FileInfo, error) {
 	for {
 		batch, remaining, err := f.readdir()
 		if err != nil {
+			if len(res) == 0 {
+				return nil, &os.PathError{"readdir", f.name, interpretException(err)}
+			}
 			return res, &os.PathError{"readdir", f.name, interpretException(err)}
 		}
 

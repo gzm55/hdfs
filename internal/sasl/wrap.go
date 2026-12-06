@@ -13,12 +13,14 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"math"
 )
 
 const (
-	macHMACLen    = 10
-	macMsgTypeLen = 2
-	macSeqNumLen  = 4
+	macHMACLen     = 10
+	macMsgTypeLen  = 2
+	macSeqNumLen   = 4
+	wrapOverhead   = macHMACLen + macMsgTypeLen + macSeqNumLen
 )
 
 // macMsgType is the RFC 2831 message type constant (version 0x0100).
@@ -79,8 +81,11 @@ func NewRFC2831Wrap(a1 string, qop string, cipher string) (*RFC2831Wrap, error) 
 // Wrap produces a single RFC 2831 wrapped message: [msg|hmac|msgType|seqnum],
 // with [msg|hmac] encrypted first if privacy was negotiated.
 func (w *RFC2831Wrap) Wrap(msg []byte) []byte {
+	if len(msg) > math.MaxInt-wrapOverhead {
+		panic("sasl: message too large to wrap")
+	}
 	seq := seqNumBytes(w.sendSeqNum)
-	out := make([]byte, 0, len(msg)+macHMACLen+macMsgTypeLen+macSeqNumLen)
+	out := make([]byte, 0, len(msg)+wrapOverhead)
 
 	// The HMAC is computed over the plaintext message.
 	w.sendMAC.Reset()
@@ -122,13 +127,11 @@ func (w *RFC2831Wrap) Unwrap(input []byte) ([]byte, error) {
 		return nil, errors.New("digest-md5 wrapped message has an invalid sequence number")
 	}
 
-	payloadLen := len(input) - macMsgTypeLen - macSeqNumLen
-	var payload []byte
+	payload := make([]byte, len(input)-macMsgTypeLen-macSeqNumLen)
+	copy(payload, input[:len(payload)])
+
 	if w.qop == QopPrivacy {
-		payload = make([]byte, payloadLen)
-		w.decryptor.XORKeyStream(payload, input[:payloadLen])
-	} else {
-		payload = input[:payloadLen]
+		w.decryptor.XORKeyStream(payload, payload)
 	}
 
 	dataLen := len(payload) - macHMACLen
@@ -146,9 +149,6 @@ func (w *RFC2831Wrap) Unwrap(input []byte) ([]byte, error) {
 	}
 
 	w.readSeqNum++
-	if w.qop != QopPrivacy {
-		return bytes.Clone(msg), nil
-	}
 	return msg, nil
 }
 

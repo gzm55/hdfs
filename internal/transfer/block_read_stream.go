@@ -12,6 +12,11 @@ import (
 
 var errInvalidChecksum = errors.New("invalid checksum")
 
+// maxPacketDataLength caps the payload size of a single datanode packet (64 MiB)
+// to prevent integer overflow or OOM allocations on malformed packet headers.
+const maxPacketDataLength = 64 << 20
+const maxChecksumSize = 64
+
 // blockReadStream implements io.Reader for reading a packet stream for a single
 // block from a single datanode.
 type blockReadStream struct {
@@ -36,8 +41,11 @@ type blockReadStream struct {
 }
 
 func newBlockReadStream(reader io.Reader, chunkSize int, checksumTab *crc32.Table, checksumSize int) *blockReadStream {
-	if chunkSize <= 0 {
+	if chunkSize <= 0 || chunkSize > maxPacketDataLength {
 		chunkSize = outboundChunkSize
+	}
+	if checksumSize < 0 || checksumSize > maxChecksumSize {
+		checksumSize = 0
 	}
 	return &blockReadStream{
 		reader:       reader,
@@ -77,6 +85,9 @@ func (s *blockReadStream) Read(b []byte) (int, error) {
 	}
 
 	remainingInPacket := s.packetLength - (s.chunkIndex * s.chunkSize)
+	if remainingInPacket <= 0 || remainingInPacket > maxPacketDataLength {
+		return 0, errInvalidResponse
+	}
 
 	// For small reads, buffer a single chunk so we can verify its full CRC
 	// before delivering bytes to the caller.
@@ -84,6 +95,9 @@ func (s *blockReadStream) Read(b []byte) (int, error) {
 		chunkSize := s.chunkSize
 		if chunkSize > remainingInPacket {
 			chunkSize = remainingInPacket
+		}
+		if chunkSize <= 0 || chunkSize > maxPacketDataLength {
+			return 0, errInvalidResponse
 		}
 
 		if cap(s.chunkBuf) < chunkSize {
@@ -179,17 +193,30 @@ func (s *blockReadStream) startPacket() error {
 	}
 
 	dataLength := int(header.GetDataLen())
-	if dataLength < 0 {
+	if dataLength < 0 || dataLength > maxPacketDataLength {
+		return errInvalidResponse
+	}
+
+	chunkSize := s.chunkSize
+	if chunkSize <= 0 || chunkSize > maxPacketDataLength {
 		return errInvalidResponse
 	}
 
 	numChunks := 0
 	if dataLength > 0 {
-		numChunks = (dataLength + s.chunkSize - 1) / s.chunkSize
+		numChunks = (dataLength-1)/chunkSize + 1
 	}
 
-	checksumsLength := numChunks * s.checksumSize
+	checksumSize := s.checksumSize
+	if checksumSize < 0 || checksumSize > maxChecksumSize {
+		return errInvalidResponse
+	}
+
+	checksumsLength := numChunks * checksumSize
 	if checksumsLength > 0 {
+		if checksumsLength > maxPacketDataLength {
+			return errInvalidResponse
+		}
 		if cap(s.checksums) < checksumsLength {
 			s.checksums = make([]byte, checksumsLength)
 		}
