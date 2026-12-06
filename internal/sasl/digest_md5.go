@@ -3,6 +3,7 @@ package sasl
 import (
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -82,10 +83,21 @@ func (d *DigestMD5Handshake) ChallengeStep1(challenge []byte) ([]byte, error) {
 	d.Cnonce = cnonce
 
 	d.cipher = ChooseCipher(d.token.Cipher)
+	if d.token.Qop[0] == QopPrivacy && d.cipher == "" {
+		return nil, fmt.Errorf("no supported cipher offered for qop %s (offered: %v)", QopPrivacy, d.token.Cipher)
+	}
 	rspdigest := d.compute(true)
 
 	ret := fmt.Sprintf(`username="%s", realm="%s", nonce="%s", cnonce="%s", nc=%08x, qop=%s, digest-uri="%s/%s", response=%s, charset=utf-8`,
-		d.AuthID, d.token.Realm, d.token.Nonce, d.Cnonce, 1, d.token.Qop[0], d.Service, d.Hostname, rspdigest)
+		escapeQuoted(string(d.AuthID)),
+		escapeQuoted(d.token.Realm),
+		escapeQuoted(d.token.Nonce),
+		escapeQuoted(d.Cnonce),
+		1,
+		d.token.Qop[0],
+		escapeQuoted(d.Service),
+		escapeQuoted(d.Hostname),
+		rspdigest)
 
 	if d.cipher != "" {
 		ret += ", cipher=" + d.cipher
@@ -94,16 +106,28 @@ func (d *DigestMD5Handshake) ChallengeStep1(challenge []byte) ([]byte, error) {
 	return []byte(ret), nil
 }
 
+func escapeQuoted(s string) string {
+	if !strings.ContainsAny(s, `\"`) {
+		return s
+	}
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, `"`, `\"`)
+}
+
 // challengeStep2 implements step two of RFC 2831: verify the server's
 // rspauth digest, proving it shares the same password.
 func (d *DigestMD5Handshake) ChallengeStep2(challenge []byte) error {
-	rspauth := strings.Split(string(challenge), "=")
+	if d.token == nil {
+		return errors.New("ChallengeStep2 called before ChallengeStep1")
+	}
 
-	if rspauth[0] != "rspauth" {
+	key, val, ok := strings.Cut(string(challenge), "=")
+	if !ok || strings.TrimSpace(key) != "rspauth" {
 		return fmt.Errorf("rspauth not in '%s'", string(challenge))
 	}
 
-	if rspauth[1] != d.compute(false) {
+	expected := d.compute(false)
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(val)), []byte(expected)) != 1 {
 		return errors.New("rspauth did not match digest")
 	}
 

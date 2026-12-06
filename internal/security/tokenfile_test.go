@@ -3,6 +3,7 @@ package security
 import (
 	"bytes"
 	"encoding/hex"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -303,5 +304,38 @@ func TestLoadCredentialsFile(t *testing.T) {
 	_, err = LoadCredentialsFile(filepath.Join(t.TempDir(), "missing"))
 	if err == nil {
 		t.Errorf("expected error for missing file, got none")
+	}
+}
+
+func TestByteReaderOverflowAndCloning(t *testing.T) {
+	// readN with math.MaxInt when pos > 0 must not overflow or panic.
+	r := &byteReader{data: []byte("abcdef"), pos: 2}
+	if _, err := r.readN(math.MaxInt); err == nil {
+		t.Fatal("expected error on readN(math.MaxInt), got nil")
+	}
+
+	// 9-byte vLong with high bit set (overflowing signed int64) must fail.
+	// 0x88 as int8 is -120 -> length = -111 - (-120) = 9 bytes.
+	overflow := []byte{0x88, 0x80, 0, 0, 0, 0, 0, 0, 0}
+	r2 := &byteReader{data: overflow}
+	if _, err := r2.readVLong(); err == nil {
+		t.Fatal("expected error on overflowing 9-byte vLong, got nil")
+	}
+
+	// Mutating original input slice must not mutate parsed Token bytes.
+	tokens := &bytes.Buffer{}
+	tokens.Write(vInt(1))
+	tokens.Write(textValue("nn"))
+	tokens.Write(tokenValue([]byte("ident"), []byte("secret"), "HDFS_DELEGATION_TOKEN", "nn:9000"))
+	data := buildTokenFile(tokenStorageFormatWritable, tokens.Bytes(), vInt(0))
+
+	creds, err := ParseCredentials(data)
+	if err != nil {
+		t.Fatalf("ParseCredentials failed: %s", err)
+	}
+	clear(data)
+	tok := creds.Tokens["nn"]
+	if string(tok.Identifier) != "ident" || string(tok.Password) != "secret" {
+		t.Fatalf("parsed token aliased input slice: id=%q pw=%q", tok.Identifier, tok.Password)
 	}
 }

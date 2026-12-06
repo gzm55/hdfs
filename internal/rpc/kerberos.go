@@ -39,7 +39,7 @@ func (c *NamenodeConnection) doKerberosHandshake() error {
 
 	var krbAuth, tokenAuth *hadoop.RpcSaslProto_SaslAuth
 	for _, m := range resp.GetAuths() {
-		switch *m.Method {
+		switch m.GetMethod() {
 		case "KERBEROS":
 			krbAuth = m
 		case "TOKEN":
@@ -107,9 +107,12 @@ func (c *NamenodeConnection) doKerberosHandshake() error {
 		return err
 	}
 
-	_, err = nnToken.Verify(sessionKey, keyusage.GSSAPI_ACCEPTOR_SEAL)
+	ok, err := nnToken.Verify(sessionKey, keyusage.GSSAPI_ACCEPTOR_SEAL)
 	if err != nil {
-		return fmt.Errorf("invalid server token: %s", err)
+		return fmt.Errorf("invalid server token: %w", err)
+	}
+	if !ok {
+		return errors.New("invalid server token: verification failed")
 	}
 
 	// Sign the payload and send it back to the namenode.
@@ -149,10 +152,10 @@ func (c *NamenodeConnection) writeSaslRequest(req *hadoop.RpcSaslProto) error {
 	return err
 }
 
-func (c *NamenodeConnection) readSaslResponse(expectedState hadoop.RpcSaslProto_SaslState) (*hadoop.RpcSaslProto, error) {
+func (c *NamenodeConnection) readSaslMessage() (*hadoop.RpcSaslProto, error) {
 	rrh := &hadoop.RpcResponseHeaderProto{}
 	resp := &hadoop.RpcSaslProto{}
-	err := readRPCPacket(c.conn, rrh, resp)
+	err := readRPCPacket(c.connReader(), rrh, resp)
 	if err != nil {
 		return nil, err
 	} else if int32(rrh.GetCallId()) != saslRpcCallId {
@@ -164,6 +167,15 @@ func (c *NamenodeConnection) readSaslResponse(expectedState hadoop.RpcSaslProto_
 			code:      int(rrh.GetErrorDetail()),
 			exception: rrh.GetExceptionClassName(),
 		}
+	}
+
+	return resp, nil
+}
+
+func (c *NamenodeConnection) readSaslResponse(expectedState hadoop.RpcSaslProto_SaslState) (*hadoop.RpcSaslProto, error) {
+	resp, err := c.readSaslMessage()
+	if err != nil {
+		return nil, err
 	} else if resp.GetState() != expectedState {
 		return nil, fmt.Errorf("unexpected SASL state: %s", resp.GetState().String())
 	}
@@ -233,7 +245,10 @@ func forwardConfirms(name, addr string, resolver hostResolver) bool {
 // spnHost returns the host to substitute into the SPN. DNS resolution is
 // skipped entirely when the configured SPN does not use the '_HOST' wildcard.
 func (c *NamenodeConnection) spnHost() string {
-	host, _, _ := net.SplitHostPort(c.host.address)
+	host, _, err := net.SplitHostPort(c.host.address)
+	if err != nil {
+		host = c.host.address
+	}
 	if strings.Contains(c.kerberosServicePrincipleName, "_HOST") {
 		return resolveSPNHost(host, defaultHostResolver)
 	}

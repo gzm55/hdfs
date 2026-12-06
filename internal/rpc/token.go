@@ -86,27 +86,43 @@ func (c *NamenodeConnection) doTokenHandshake() error {
 		return err
 	}
 
-	// The server replies with its own digest (rspauth), proving it shares the
-	// token secret.
-	resp, err = c.readSaslResponse(hadoop.RpcSaslProto_CHALLENGE)
+	// The server replies either with a CHALLENGE carrying its rspauth digest
+	// (requiring an empty RESPONSE followed by SUCCESS), or directly with
+	// SUCCESS carrying rspauth in its Token (as JDK's DigestMD5Server does
+	// when completing in a single round-trip).
+	resp, err = c.readSaslMessage()
 	if err != nil {
 		return err
 	}
 
-	err = dgst.ChallengeStep2(resp.GetToken())
-	if err != nil {
-		return fmt.Errorf("invalid server response: %s", err)
-	}
+	switch resp.GetState() {
+	case hadoop.RpcSaslProto_CHALLENGE:
+		err = dgst.ChallengeStep2(resp.GetToken())
+		if err != nil {
+			return fmt.Errorf("invalid server response: %w", err)
+		}
 
-	// The final response is empty; the server follows up with a SUCCESS.
-	err = c.writeSaslRequest(&hadoop.RpcSaslProto{
-		State: hadoop.RpcSaslProto_RESPONSE.Enum(),
-	})
-	if err != nil {
+		// The final response is empty; the server follows up with a SUCCESS.
+		err = c.writeSaslRequest(&hadoop.RpcSaslProto{
+			State: hadoop.RpcSaslProto_RESPONSE.Enum(),
+		})
+		if err != nil {
+			return err
+		}
+
+		// Read the final response. If it's a SUCCESS, then we're done here.
+		_, err = c.readSaslResponse(hadoop.RpcSaslProto_SUCCESS)
 		return err
-	}
 
-	// Read the final response. If it's a SUCCESS, then we're done here.
-	_, err = c.readSaslResponse(hadoop.RpcSaslProto_SUCCESS)
-	return err
+	case hadoop.RpcSaslProto_SUCCESS:
+		if len(resp.GetToken()) > 0 {
+			if err := dgst.ChallengeStep2(resp.GetToken()); err != nil {
+				return fmt.Errorf("invalid server response: %w", err)
+			}
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unexpected SASL state: %s", resp.GetState().String())
+	}
 }

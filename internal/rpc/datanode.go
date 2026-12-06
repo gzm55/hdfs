@@ -13,7 +13,6 @@ package rpc
 // WRAP messages.
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -101,13 +100,13 @@ func NewDatanodeConnection(options DatanodeConnectionOptions) (*DatanodeConnecti
 
 	err = c.setTimeout()
 	if err != nil {
-		conn.Close()
+		c.Close()
 		return nil, err
 	}
 
 	err = c.doDatanodeHandshake(options)
 	if err != nil {
-		conn.Close()
+		c.Close()
 		return nil, err
 	}
 
@@ -123,6 +122,9 @@ func (c *DatanodeConnection) Execute(method string, req proto.Message, resp prot
 	}
 
 	c.currentRequestID++
+	if c.currentRequestID <= 0 {
+		c.currentRequestID = 1
+	}
 	requestID := c.currentRequestID
 
 	err = c.transport.writeRequest(c.conn, method, requestID, req)
@@ -136,7 +138,9 @@ func (c *DatanodeConnection) Execute(method string, req proto.Message, resp prot
 // Close terminates the connection to the datanode.
 func (c *DatanodeConnection) Close() error {
 	if c.conn != nil {
-		return c.conn.Close()
+		err := c.conn.Close()
+		c.conn = nil
+		return err
 	}
 
 	return nil
@@ -179,15 +183,19 @@ func (c *DatanodeConnection) doDatanodeHandshake(options DatanodeConnectionOptio
 		// Clusters with block access tokens disabled reject the SASL
 		// handshake outright by closing the connection; retry
 		// unauthenticated on a fresh connection.
-		c.conn.Close()
+		c.Close()
+		c.transport = &basicTransport{
+			clientID: c.ClientID,
+			protocol: datanodeProtocolClass,
+		}
 		conn, dialErr := c.dialFunc(context.Background(), "tcp", options.Address)
 		if dialErr != nil {
-			return fmt.Errorf("SASL handshake: %s", err)
+			return fmt.Errorf("SASL handshake: %w", err)
 		}
 
 		c.conn = conn
 		if err := c.setTimeout(); err != nil {
-			conn.Close()
+			c.Close()
 			return err
 		}
 	}
@@ -377,7 +385,11 @@ func datanodeTokenHandshake(conn net.Conn, clientID []byte, token *hadoop.TokenP
 		}
 
 	case hadoop.RpcSaslProto_SUCCESS:
-		// Handshake complete.
+		if len(resp.GetToken()) > 0 {
+			if err := dgst.ChallengeStep2(resp.GetToken()); err != nil {
+				return nil, fmt.Errorf("invalid server response: %w", err)
+			}
+		}
 
 	default:
 		return nil, fmt.Errorf("unexpected SASL state: %s", resp.GetState().String())
@@ -397,7 +409,6 @@ func datanodeTokenHandshake(conn net.Conn, clientID []byte, token *hadoop.TokenP
 			clientID: clientID,
 			protocol: datanodeProtocolClass,
 		},
-		conn: conn,
 		wrap: wrap,
 	}, nil
 }
@@ -468,7 +479,6 @@ func readSaslMessageFrom(conn net.Conn) (*hadoop.RpcSaslProto, error) {
 type digestSaslTransport struct {
 	basicTransport
 
-	conn net.Conn
 	wrap *sasl.RFC2831Wrap
 }
 
@@ -511,7 +521,7 @@ func (t *digestSaslTransport) readResponse(r io.Reader, method string, requestID
 	}
 
 	rrh := &hadoop.RpcResponseHeaderProto{}
-	err = readRPCPacket(bytes.NewReader(payload), rrh, resp)
+	err = readRPCPacketFromSlice(payload, rrh, resp)
 	if err != nil {
 		return err
 	} else if int32(rrh.GetCallId()) != requestID {
