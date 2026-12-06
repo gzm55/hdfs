@@ -43,7 +43,7 @@ func (c *Client) ListEncryptionZones() ([]EncryptionZone, error) {
 			prevID = zone.GetId()
 		}
 
-		if !resp.GetHasMore() {
+		if !resp.GetHasMore() || len(resp.GetZones()) == 0 {
 			return zones, nil
 		}
 	}

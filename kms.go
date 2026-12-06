@@ -2,16 +2,15 @@ package hdfs
 
 import (
 	"bytes"
-	"crypto/aes"
-	"io/ioutil"
-	"math/rand"
-
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/pkg/errors"
 
@@ -22,14 +21,24 @@ import (
 const (
 	kmsSchemeHTTP  = "kms://http@"
 	kmsSchemeHTTPS = "kms://https@"
+
+	defaultKMSHTTPTimeout = 30 * time.Second
+	maxKMSResponseBytes   = 1 << 20 // 1 MiB
 )
 
-func (c *Client) kmsAuth(url string) error {
+func (c *Client) kmsAuth(rawURL string) error {
 	if c.options.KerberosClient == nil {
-		url += ("&user.name=" + c.options.User)
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return err
+		}
+		q := u.Query()
+		q.Set("user.name", c.options.User)
+		u.RawQuery = q.Encode()
+		rawURL = u.String()
 	}
 
-	req, err := http.NewRequest("OPTIONS", url, nil)
+	req, err := http.NewRequest("OPTIONS", rawURL, nil)
 	if err != nil {
 		return err
 	}
@@ -44,7 +53,10 @@ func (c *Client) kmsAuth(url string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	// Drain up to a bounded amount so the underlying HTTP keep-alive
+	// connection can be reused.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxKMSResponseBytes))
+	resp.Body.Close()
 
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("bad kms auth status: %v", resp.StatusCode)
@@ -81,15 +93,23 @@ func kmsParseProviderUri(uri string) ([]string, error) {
 	for i, s := range parts {
 		path_index := strings.Index(s, "/")
 		if path_index > -1 {
-			path = s[path_index:]
+			path = strings.TrimRight(s[path_index:], "/")
 			s = s[:path_index]
 		}
-		port_index := strings.Index(s, ":")
+		// Handle IPv6 bracketed hosts like [::1]:9600 without splitting on IPv6 colons.
+		port_index := -1
+		if strings.HasPrefix(s, "[") {
+			if closeBracket := strings.Index(s, "]"); closeBracket > 0 && closeBracket+1 < len(s) && s[closeBracket+1] == ':' {
+				port_index = closeBracket + 1
+			}
+		} else {
+			port_index = strings.Index(s, ":")
+		}
 		if port_index > -1 {
 			port = s[port_index:]
 			s = s[:port_index]
 		}
-		if (path_index > -1 || port_index > -1) && i+1 != len(parts) {
+		if s == "" || ((path_index > -1 || port_index > -1) && i+1 != len(parts)) {
 			return nil, fmt.Errorf("bad uri: %v", original_uri)
 		}
 		urls = append(urls, proto+s)
@@ -118,42 +138,46 @@ func (c *Client) kmsUrl(einfo *hdfs.FileEncryptionInfoProto) ([]string, error) {
 	// Reorder urls. Simple method to round robin calls across em.
 	rand.Shuffle(len(urls), func(i, j int) { urls[i], urls[j] = urls[j], urls[i] })
 
+	escapedVersion := url.PathEscape(einfo.GetEzKeyVersionName())
 	for i := range urls {
-		urls[i] = urls[i] + "/v1/keyversion/" + url.QueryEscape(*einfo.EzKeyVersionName) + "/_eek?eek_op=decrypt"
+		urls[i] = urls[i] + "/v1/keyversion/" + escapedVersion + "/_eek?eek_op=decrypt"
 	}
 
 	return urls, nil
 }
 
-func (c *Client) kmsRequest(url string, requestBody []byte) ([]byte, int, error) {
-	resp, err := c.http.Post(url, "application/json", bytes.NewBuffer(requestBody))
+func (c *Client) kmsRequest(rawURL string, requestBody []byte) ([]byte, int, error) {
+	resp, err := c.http.Post(rawURL, "application/json", bytes.NewReader(requestBody))
 	if err != nil {
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
 
-	var responseBody []byte
-	responseBody, err = ioutil.ReadAll(resp.Body)
+	limited := io.LimitReader(resp.Body, maxKMSResponseBytes+1)
+	responseBody, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, 0, err
+	}
+	if len(responseBody) > maxKMSResponseBytes {
+		return nil, 0, fmt.Errorf("KMS response exceeds maximum size (%d bytes)", maxKMSResponseBytes)
 	}
 
 	return responseBody, resp.StatusCode, nil
 }
 
-func (c *Client) kmsDecrypt(url string, requestBody []byte) ([]byte, error) {
-	responseBody, statusCode, err := c.kmsRequest(url, requestBody)
+func (c *Client) kmsDecrypt(rawURL string, requestBody []byte) ([]byte, error) {
+	responseBody, statusCode, err := c.kmsRequest(rawURL, requestBody)
 	if err != nil {
 		return nil, err
 	}
 
 	if statusCode == 401 {
-		err = c.kmsAuth(url)
+		err = c.kmsAuth(rawURL)
 		if err != nil {
 			return nil, err
 		}
 		// retry with cookie
-		responseBody, statusCode, err = c.kmsRequest(url, requestBody)
+		responseBody, statusCode, err = c.kmsRequest(rawURL, requestBody)
 		if err != nil {
 			return nil, err
 		}
@@ -176,20 +200,23 @@ func (c *Client) kmsDecrypt(url string, requestBody []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	type KmsRespose struct {
+	type KmsResponse struct {
 		Key string `json:"material"`
 	}
-	var kmsResponseJson KmsRespose
+	var kmsResponseJson KmsResponse
 	if err = json.Unmarshal(responseBody, &kmsResponseJson); err != nil {
 		return nil, err
 	}
 
-	var key []byte
-	key, err = base64.RawURLEncoding.DecodeString(kmsResponseJson.Key)
+	// Accept both unpadded and '='-padded base64url encodings from KMS.
+	material := strings.TrimRight(kmsResponseJson.Key, "=")
+	key, err := base64.RawURLEncoding.DecodeString(material)
 	if err != nil {
 		return nil, err
 	}
-	if len(key) != aes.BlockSize {
+	switch len(key) {
+	case 16, 24, 32: // AES-128, AES-192, AES-256
+	default:
 		return nil, fmt.Errorf("unexpected key size from KMS: %v", len(key))
 	}
 
@@ -198,10 +225,10 @@ func (c *Client) kmsDecrypt(url string, requestBody []byte) ([]byte, error) {
 
 func (c *Client) kmsGetKey(einfo *hdfs.FileEncryptionInfoProto) (*transparentEncryptionInfo, error) {
 	if einfo.GetCryptoProtocolVersion() != hdfs.CryptoProtocolVersionProto_ENCRYPTION_ZONES {
-		return nil, fmt.Errorf("not supported CryptoProtocolVersion %v", einfo.CryptoProtocolVersion)
+		return nil, fmt.Errorf("not supported CryptoProtocolVersion %v", einfo.GetCryptoProtocolVersion())
 	}
 	if einfo.GetSuite() != hdfs.CipherSuiteProto_AES_CTR_NOPADDING {
-		return nil, fmt.Errorf("not supported CipherSuiteProto %v", einfo.Suite)
+		return nil, fmt.Errorf("not supported CipherSuiteProto %v", einfo.GetSuite())
 	}
 
 	urls, err := c.kmsUrl(einfo)
@@ -210,16 +237,17 @@ func (c *Client) kmsGetKey(einfo *hdfs.FileEncryptionInfoProto) (*transparentEnc
 	}
 
 	requestBody, err := json.Marshal(map[string]string{
-		"material": base64.URLEncoding.EncodeToString(einfo.Key),
-		"iv":       base64.URLEncoding.EncodeToString(einfo.Iv),
-		"name":     *einfo.KeyName})
+		"material": base64.URLEncoding.EncodeToString(einfo.GetKey()),
+		"iv":       base64.URLEncoding.EncodeToString(einfo.GetIv()),
+		"name":     einfo.GetKeyName(),
+	})
 	if err != nil {
 		return nil, err
 	}
 
 	var key []byte
-	for _, url := range urls {
-		key, err = c.kmsDecrypt(url, requestBody)
+	for _, u := range urls {
+		key, err = c.kmsDecrypt(u, requestBody)
 		if err == nil {
 			break
 		}
@@ -231,6 +259,6 @@ func (c *Client) kmsGetKey(einfo *hdfs.FileEncryptionInfoProto) (*transparentEnc
 
 	return &transparentEncryptionInfo{
 		key: key,
-		iv:  einfo.Iv,
+		iv:  einfo.GetIv(),
 	}, nil
 }

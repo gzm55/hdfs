@@ -89,7 +89,7 @@ func (fi *FileInfo) Mode() os.FileMode {
 }
 
 func (fi *FileInfo) ModTime() time.Time {
-	return time.Unix(0, int64(fi.status.GetModificationTime())*int64(time.Millisecond))
+	return time.UnixMilli(int64(fi.status.GetModificationTime()))
 }
 
 func (fi *FileInfo) IsDir() bool {
@@ -119,7 +119,7 @@ func (fi *FileInfo) OwnerGroup() string {
 // namenode (dfs.namenode.accesstime.precision = 0), this will always be the
 // zero time.
 func (fi *FileInfo) AccessTime() time.Time {
-	return time.Unix(0, int64(fi.status.GetAccessTime())*int64(time.Millisecond))
+	return time.UnixMilli(int64(fi.status.GetAccessTime()))
 }
 
 // Replication returns the configured block replication factor for a file.
@@ -160,8 +160,10 @@ func (fi *FileInfo) IsErasureCoded() bool {
 // file, or "Replicated" if the file uses replication. This mirrors the value
 // printed by `hadoop fs -ls -e` and `hadoop fs -count -e`.
 func (fi *FileInfo) ErasureCodingPolicy() string {
-	if policy := fi.status.GetEcPolicy(); policy != nil && policy.GetName() != "" {
-		return policy.GetName()
+	if policy := fi.status.GetEcPolicy(); policy != nil {
+		if resolved := erasureCodingPolicyFromProto(policy); resolved.Name != "" {
+			return resolved.Name
+		}
 	}
 
 	return "Replicated"

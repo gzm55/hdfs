@@ -43,7 +43,9 @@ func (c *Client) DisallowSnapshots(dir string) error {
 func (c *Client) CreateSnapshot(dir, name string) (string, error) {
 	allowSnapshotReq := &hdfs.CreateSnapshotRequestProto{
 		SnapshotRoot: &dir,
-		SnapshotName: &name,
+	}
+	if name != "" {
+		allowSnapshotReq.SnapshotName = &name
 	}
 	allowSnapshotRes := &hdfs.CreateSnapshotResponseProto{}
 

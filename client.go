@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -43,7 +42,7 @@ type Client struct {
 	namenode *rpc.NamenodeConnection
 	options  ClientOptions
 
-	cacheMu       sync.Mutex
+	cacheMu       sync.RWMutex
 	defaults      *hdfs.FsServerDefaultsProto
 	encryptionKey *hdfs.DataEncryptionKeyProto
 
@@ -52,12 +51,14 @@ type Client struct {
 
 	// delegation token state; token is nil unless the client authenticated
 	// using a delegation token.
-	token       *Token
-	tokenExpiry time.Time
-	tokenMaxAge time.Duration
+	token        *Token
+	tokenExpiry  time.Time
+	tokenMaxDate time.Time
+	tokenMaxAge  time.Duration
 
 	renewMu   sync.Mutex
 	renewStop chan struct{}
+	closeOnce sync.Once
 }
 
 // ClientOptions represents the configurable options for a client.
@@ -194,9 +195,9 @@ type ClientOptions struct {
 func ClientOptionsFromConf(conf hadoopconf.HadoopConf) ClientOptions {
 	options := ClientOptions{Addresses: conf.Namenodes()}
 
-	options.UseDatanodeHostname = (conf["dfs.client.use.datanode.hostname"] == "true")
+	options.UseDatanodeHostname = strings.EqualFold(strings.TrimSpace(conf["dfs.client.use.datanode.hostname"]), "true")
 
-	if strings.ToLower(conf["hadoop.security.authentication"]) == "kerberos" {
+	if strings.EqualFold(strings.TrimSpace(conf["hadoop.security.authentication"]), "kerberos") {
 		// Set an empty KerberosClient here so that the user is forced to either
 		// unset it (disabling kerberos altogether) or replace it with a valid
 		// client. If the user does neither, NewClient will return an error.
@@ -204,7 +205,7 @@ func ClientOptionsFromConf(conf hadoopconf.HadoopConf) ClientOptions {
 	}
 
 	if conf["dfs.namenode.kerberos.principal"] != "" {
-		options.KerberosServicePrincipleName = strings.Split(conf["dfs.namenode.kerberos.principal"], "@")[0]
+		options.KerberosServicePrincipleName = strings.Split(strings.TrimSpace(conf["dfs.namenode.kerberos.principal"]), "@")[0]
 	}
 
 	// Note that we take the highest setting, rather than allowing a range of
@@ -212,6 +213,9 @@ func ClientOptionsFromConf(conf hadoopconf.HadoopConf) ClientOptions {
 	// alphabetical for our convenience.
 	dataTransferProt := strings.Split(
 		strings.ToLower(conf["dfs.data.transfer.protection"]), ",")
+	for i := range dataTransferProt {
+		dataTransferProt[i] = strings.TrimSpace(dataTransferProt[i])
+	}
 	sort.Strings(dataTransferProt)
 
 	for _, val := range dataTransferProt {
@@ -225,7 +229,7 @@ func ClientOptionsFromConf(conf hadoopconf.HadoopConf) ClientOptions {
 		}
 	}
 
-	if strings.ToLower(conf["dfs.encrypt.data.transfer"]) == "true" {
+	if strings.EqualFold(strings.TrimSpace(conf["dfs.encrypt.data.transfer"]), "true") {
 		options.DataTransferProtection = "privacy"
 	} else {
 		// See the comment for this property above.
@@ -233,7 +237,7 @@ func ClientOptionsFromConf(conf hadoopconf.HadoopConf) ClientOptions {
 	}
 
 	// dfs.client.socket-timeout is in milliseconds in Hadoop's configuration.
-	if timeout := conf["dfs.client.socket-timeout"]; timeout != "" {
+	if timeout := strings.TrimSpace(conf["dfs.client.socket-timeout"]); timeout != "" {
 		if millis, err := strconv.Atoi(timeout); err == nil && millis > 0 {
 			options.DatanodeReadTimeout = time.Duration(millis) * time.Millisecond
 		}
@@ -304,10 +308,14 @@ func NewClient(options ClientOptions) (*Client, error) {
 		return nil, errors.New("cant create cookie jar")
 	}
 
-	// Not extending ClientOptions to preserve compatibility, so timeouts not configured.
-	http := &http.Client{Jar: jar}
+	// Configure a reasonable HTTP timeout so a blackholed KMS endpoint fails
+	// over to the next configured KMS URL instead of hanging forever.
+	httpClient := &http.Client{
+		Jar:     jar,
+		Timeout: defaultKMSHTTPTimeout,
+	}
 
-	c := &Client{namenode: namenode, options: options, http: http, token: options.Token}
+	c := &Client{namenode: namenode, options: options, http: httpClient, token: options.Token}
 
 	if options.Token != nil {
 		if err := c.startTokenRenewal(); err != nil {
@@ -417,33 +425,58 @@ func (c *Client) ReadFile(filename string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	defer f.Close()
-	return ioutil.ReadAll(f)
+
+	// Pre-size the slice from Stat().Size() (matching os.ReadFile) to avoid
+	// repeated buffer growth and copies for large files, while still reading
+	// to EOF for under-construction files whose visible length may exceed Stat.
+	size := int(f.Stat().Size()) + 1
+	if size < 512 || int64(size-1) != f.Stat().Size() {
+		size = 512
+	}
+	// Cap initial pre-allocation so a corrupt/huge stat size doesn't panic.
+	const maxPrealloc = 64 << 20
+	if size > maxPrealloc {
+		size = maxPrealloc
+	}
+
+	data := make([]byte, 0, size)
+	for {
+		if len(data) >= cap(data) {
+			d := append(data[:cap(data)], 0)
+			data = d[:len(data)]
+		}
+		n, err := f.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return data, err
+		}
+	}
 }
 
 // CopyToLocal copies the HDFS file specified by src to the local file at dst.
 // If dst already exists, it will be overwritten.
 func (c *Client) CopyToLocal(src string, dst string) error {
+	remote, err := c.Open(src)
+	if err != nil {
+		return err
+	}
+	defer remote.Close()
+
 	local, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
 
-	defer local.Close()
-
-	remote, err := c.Open(src)
-	if err != nil {
-		return err
+	_, copyErr := io.Copy(local, remote)
+	closeErr := local.Close()
+	if copyErr != nil {
+		return copyErr
 	}
-
-	_, err = io.Copy(local, remote)
-	if err != nil {
-		remote.Close()
-		return err
-	}
-
-	return remote.Close()
+	return closeErr
 }
 
 // CopyToRemote copies the local file specified by src to the HDFS file at dst.
@@ -468,11 +501,36 @@ func (c *Client) CopyToRemote(src string, dst string) error {
 	return remote.Close()
 }
 
+// dataEncryptionKeyRefreshMargin refreshes cached data encryption keys shortly
+// before their expiry date so in-flight datanode dials do not fail with an
+// expired key on long-lived clients.
+const dataEncryptionKeyRefreshMargin = time.Minute
+
+func isEncryptionKeyValid(key *hdfs.DataEncryptionKeyProto, now time.Time) bool {
+	if key == nil {
+		return false
+	}
+	expiry := key.GetExpiryDate()
+	if expiry == 0 {
+		return true
+	}
+	return now.Add(dataEncryptionKeyRefreshMargin).UnixMilli() < int64(expiry)
+}
+
 func (c *Client) fetchDataEncryptionKey() (*hdfs.DataEncryptionKeyProto, error) {
+	now := time.Now()
+	c.cacheMu.RLock()
+	if isEncryptionKeyValid(c.encryptionKey, now) {
+		key := c.encryptionKey
+		c.cacheMu.RUnlock()
+		return key, nil
+	}
+	c.cacheMu.RUnlock()
+
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 
-	if c.encryptionKey != nil {
+	if isEncryptionKeyValid(c.encryptionKey, time.Now()) {
 		return c.encryptionKey, nil
 	}
 
@@ -598,17 +656,32 @@ func (c *Client) startTokenRenewal() error {
 		return nil
 	}
 
+	// In Hadoop's AbstractDelegationTokenIdentifier, MaxDate is the token's
+	// maximum lifetime (default 7 days), whereas the current server-side
+	// expiry before renewal defaults to IssueDate + 24 hours. Start with the
+	// shorter of MaxDate and IssueDate + defaultTokenLifetime so a standard
+	// 24h token is renewed before it expires instead of waiting 3.5 days.
 	maxDate := time.UnixMilli(ident.MaxDate)
-	lifetime := maxDate.Sub(time.UnixMilli(ident.IssueDate))
-	if ident.IssueDate <= 0 || lifetime <= 0 {
+	issueDate := time.UnixMilli(ident.IssueDate)
+	initialExpiry := maxDate
+	lifetime := maxDate.Sub(issueDate)
+	if ident.IssueDate > 0 && lifetime > defaultTokenLifetime {
+		initialExpiry = issueDate.Add(defaultTokenLifetime)
 		lifetime = defaultTokenLifetime
+	} else if ident.IssueDate <= 0 || lifetime <= 0 {
+		lifetime = defaultTokenLifetime
+		if initialExpiry.IsZero() {
+			initialExpiry = time.Now().Add(defaultTokenLifetime)
+		}
 	}
 
-	c.tokenExpiry = maxDate
+	c.tokenMaxDate = maxDate
+	c.tokenExpiry = initialExpiry
 	c.tokenMaxAge = lifetime
-	c.renewStop = make(chan struct{})
+	stop := make(chan struct{})
+	c.renewStop = stop
 
-	go c.renewTokenLoop()
+	go c.renewTokenLoop(stop)
 	return nil
 }
 
@@ -616,34 +689,30 @@ func (c *Client) startTokenRenewal() error {
 // token is due for renewal.
 const renewTokenInterval = time.Minute
 
-// defaultTokenLifetime is the assumed delegation token lifetime when the
-// identifier doesn't carry a usable issue/max date pair. This matches the
-// Hadoop default of 24 hours.
+// defaultTokenLifetime is the assumed delegation token renewal interval when
+// the identifier only carries issue/max dates. Matches Hadoop's default of 24h.
 const defaultTokenLifetime = 24 * time.Hour
 
-// renewTokenLoop renews the delegation token once half of its lifetime has
-// elapsed, mirroring how the java client schedules renewals. A failed renewal
-// terminates the loop; the token will simply expire.
-func (c *Client) renewTokenLoop() {
+// renewTokenLoop renews the delegation token once half of its current renewal
+// window has elapsed, mirroring how the java client schedules renewals.
+func (c *Client) renewTokenLoop(stop <-chan struct{}) {
 	ticker := time.NewTicker(renewTokenInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-c.renewStop:
+		case <-stop:
 			return
 		case <-ticker.C:
 			c.renewMu.Lock()
 
-			remaining := time.Until(c.tokenExpiry)
-			if remaining <= 0 {
+			now := time.Now()
+			if !c.tokenMaxDate.IsZero() && !now.Before(c.tokenMaxDate) {
 				c.renewMu.Unlock()
 				return
 			}
 
-			// Renew at half-life. After a renewal, the namenode extends the
-			// expiry by its own renewal interval, so this naturally settles
-			// into renewing once per interval.
+			remaining := c.tokenExpiry.Sub(now)
 			if remaining > c.tokenMaxAge/2 {
 				c.renewMu.Unlock()
 				continue
@@ -651,11 +720,22 @@ func (c *Client) renewTokenLoop() {
 
 			expiry, err := c.RenewDelegationToken(c.token)
 			if err != nil {
+				// Stop permanently only on a namenode rejection (e.g. token
+				// cancelled/expired/unauthorized); transient network errors
+				// will be retried on the next tick while still before MaxDate.
+				var nnErr Error
+				if errors.As(err, &nnErr) {
+					c.renewMu.Unlock()
+					return
+				}
 				c.renewMu.Unlock()
-				return
+				continue
 			}
 
 			c.tokenExpiry = expiry
+			if interval := expiry.Sub(time.Now()); interval > 0 {
+				c.tokenMaxAge = interval
+			}
 			c.renewMu.Unlock()
 		}
 	}
@@ -663,10 +743,18 @@ func (c *Client) renewTokenLoop() {
 
 // Close terminates all underlying socket connections to remote server.
 func (c *Client) Close() error {
-	if c.renewStop != nil {
-		close(c.renewStop)
-		c.renewStop = nil
-	}
+	var err error
+	c.closeOnce.Do(func() {
+		if c.renewStop != nil {
+			close(c.renewStop)
+		}
+		if c.http != nil {
+			c.http.CloseIdleConnections()
+		}
+		if c.namenode != nil {
+			err = c.namenode.Close()
+		}
+	})
 
-	return c.namenode.Close()
+	return err
 }
