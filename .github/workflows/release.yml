@@ -90,11 +90,40 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Keyless cosign signing uses the workflow OIDC token.
+      id-token: write
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: dist
           merge-multiple: true
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Sign release archives
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for artifact in dist/gohdfs-*.tar.gz dist/gohdfs-*.zip; do
+            cosign sign-blob --yes --bundle "${artifact}.sigstore.json" "$artifact"
+          done
+
+      # Verify every bundle before publishing, so an invalid signature cannot
+      # reach a release.
+      - name: Verify release signatures
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for bundle in dist/gohdfs-*.sigstore.json; do
+            cosign verify-blob \
+              --bundle "$bundle" \
+              --certificate-identity-regexp 'https://github\.com/wgzhao/hdfs/\.github/workflows/release\.yml@refs/tags/.*' \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "${bundle%.sigstore.json}"
+          done
 
       - name: Upload Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
@@ -103,3 +132,4 @@ jobs:
           files: |
             dist/gohdfs-*.tar.gz
             dist/gohdfs-*.zip
+            dist/gohdfs-*.sigstore.json

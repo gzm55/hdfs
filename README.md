@@ -409,6 +409,16 @@ Grab the archive for your platform from the
 [releases page](https://github.com/wgzhao/hdfs/releases) (`.tar.gz` for
 Linux and macOS, `.zip` for Windows) and unzip it wherever you like.
 
+Each archive is published with a Sigstore bundle (`.sigstore.json`). With
+[cosign](https://docs.sigstore.dev/cosign/installation/) installed, verify a
+download before using it:
+
+    $ cosign verify-blob \
+        --bundle gohdfs-<version>-linux-amd64.tar.gz.sigstore.json \
+        --certificate-identity-regexp 'https://github\.com/wgzhao/hdfs/\.github/workflows/release\.yml@refs/tags/.*' \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+        gohdfs-<version>-linux-amd64.tar.gz
+
 To configure the client, it looks for your Hadoop configuration
 (`core-site.xml`, `hdfs-site.xml`, and `mapred-site.xml`) in these locations,
 in order:
