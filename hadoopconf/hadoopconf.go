@@ -120,9 +120,18 @@ func LoadFile(path string) (HadoopConf, error) {
 		return nil, err
 	}
 
+	conf, err := parseXML(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+
+	return conf, nil
+}
+
+func parseXML(data []byte) (HadoopConf, error) {
 	pList := propertyList{}
 	if err := xml.Unmarshal(data, &pList); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, err
 	}
 
 	conf := make(HadoopConf, len(pList.Property))
