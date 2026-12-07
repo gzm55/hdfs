@@ -19,6 +19,7 @@ const (
 	fileAlreadyExistsException   = "org.apache.hadoop.fs.FileAlreadyExistsException"
 	alreadyBeingCreatedException = "org.apache.hadoop.hdfs.protocol.AlreadyBeingCreatedException"
 	illegalArgumentException     = "org.apache.hadoop.HadoopIllegalArgumentException"
+	parentNotDirectoryException  = "org.apache.hadoop.fs.ParentNotDirectoryException"
 )
 
 // Error represents a remote java exception from an HDFS namenode or datanode.
@@ -60,6 +61,8 @@ func interpretException(err error) error {
 		return os.ErrExist
 	case illegalArgumentException:
 		return os.ErrInvalid
+	case parentNotDirectoryException:
+		return syscall.ENOTDIR
 	default:
 		return err
 	}
