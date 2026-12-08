@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -144,6 +145,115 @@ func parseXML(data []byte) (HadoopConf, error) {
 	}
 
 	return conf, nil
+}
+
+// minimalExactKeys are the config keys the HDFS client reads directly and that
+// must be preserved when emitting a minimal configuration.
+var minimalExactKeys = map[string]struct{}{
+	"fs.defaultFS":                               {},
+	"fs.default.name":                            {},
+	"hadoop.security.authentication":             {},
+	"dfs.nameservices":                           {},
+	"dfs.namenode.kerberos.principal":            {},
+	"dfs.data.transfer.protection":               {},
+	"dfs.encrypt.data.transfer":                  {},
+	"dfs.client.use.datanode.hostname":           {},
+	"dfs.client.socket-timeout":                  {},
+	"dfs.namenode.rpc-address":                   {},
+	"fs.trash.interval":                          {},
+	"hadoop.shell.safely.delete.limit.num.files": {},
+}
+
+// minimalPrefixes are config key prefixes the client reads dynamically, such as
+// HA nameservice entries and viewfs mount tables.
+var minimalPrefixes = []string{
+	"dfs.namenode.rpc-address.",
+	"dfs.ha.namenodes.",
+	"fs.viewfs.mounttable.",
+}
+
+// isMinimalKey reports whether key is needed to configure the client and thus
+// should be kept by Minimal.
+func isMinimalKey(key string) bool {
+	if _, ok := minimalExactKeys[key]; ok {
+		return true
+	}
+	for _, prefix := range minimalPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// Minimal returns a copy of conf with only the keys the client needs to connect:
+// namenodes (incl. HA and viewfs mounts), Kerberos, data-transfer protection,
+// client timeouts, and trash settings. It backs the `hdfs print-minimal-config`
+// command, which caches a small but sufficient configuration.
+//
+// When the client starts reading a new configuration key, add it to
+// minimalExactKeys or minimalPrefixes; TestMinimalCoversSourceConfReads fails
+// otherwise.
+func (conf HadoopConf) Minimal() HadoopConf {
+	out := make(HadoopConf)
+	for key, value := range conf {
+		if isMinimalKey(key) {
+			out[key] = value
+		}
+	}
+
+	return out
+}
+
+// MarshalXMLFile encodes the configuration as a Hadoop-style XML document with
+// a <configuration> root element.
+func (conf HadoopConf) MarshalXMLFile(w io.Writer) error {
+	keys := make([]string, 0, len(conf))
+	for key := range conf {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	pList := propertyList{Property: make([]property, 0, len(keys))}
+	for _, key := range keys {
+		pList.Property = append(pList.Property, property{Name: key, Value: conf[key]})
+	}
+
+	if _, err := io.WriteString(w, `<?xml version="1.0" encoding="UTF-8" standalone="no"?>`); err != nil {
+		return err
+	}
+
+	enc := xml.NewEncoder(w)
+	if err := enc.Encode(pList); err != nil {
+		return err
+	}
+
+	return enc.Flush()
+}
+
+// MarshalXML renders the property list with a <configuration> root element,
+// which is what Hadoop configuration files use (the default encoder would emit
+// a <propertyList> root).
+func (p propertyList) MarshalXML(enc *xml.Encoder, start xml.StartElement) error {
+	start.Name.Local = "configuration"
+	if err := enc.EncodeToken(start); err != nil {
+		return err
+	}
+
+	if err := enc.EncodeToken(xml.CharData("\n")); err != nil {
+		return err
+	}
+
+	for _, prop := range p.Property {
+		if err := enc.Encode(prop); err != nil {
+			return err
+		}
+		if err := enc.EncodeToken(xml.CharData("\n")); err != nil {
+			return err
+		}
+	}
+
+	return enc.EncodeToken(start.End())
 }
 
 // Namenodes returns the namenode hosts for the default filesystem. The

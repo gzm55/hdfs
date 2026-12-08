@@ -511,6 +511,8 @@ func main() {
 	// it's a seeeeecret command
 	case "complete":
 		complete(argv)
+	case "print-minimal-config":
+		printMinimalConfig()
 	case "help", "-h", "-help", "--help":
 		printHelp()
 	default:
