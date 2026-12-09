@@ -4,11 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
+
+	"github.com/colinmarc/hdfs/v2"
 )
 
 type rmOptions struct {
-	skipTrash bool
-	safely    bool
+	skipTrash     bool
+	safely        bool
+	preserveDirTs bool
 }
 
 func rm(paths []string, recursive bool, force bool, opts rmOptions) {
@@ -54,6 +58,24 @@ func rm(paths []string, recursive bool, force bool, opts rmOptions) {
 			continue
 		}
 
+		var dir string
+		var dirStat os.FileInfo
+		if opts.preserveDirTs {
+			// save the parent stat so we can restore its mtime/atime
+			dir = path.Dir(p)
+			if dir == p {
+				// p is the root dir; nothing to preserve
+				dirStat = nil
+			} else {
+				dirStat, err = client.Stat(dir)
+				if err != nil || !dirStat.IsDir() {
+					fmt.Fprintln(os.Stderr, &os.PathError{Op: "remove", Path: p,
+						Err: errors.New("base dir does not exist or is not a directory")})
+					dirStat = nil
+				}
+			}
+		}
+
 		if trash != nil {
 			moved, err := trash.moveToTrash(p)
 			if err != nil {
@@ -64,6 +86,13 @@ func rm(paths []string, recursive bool, force bool, opts rmOptions) {
 			}
 
 			if moved {
+				if dirStat != nil {
+					hfi := dirStat.(*hdfs.FileInfo)
+					if err := client.Chtimes(dir, hfi.AccessTime(), hfi.ModTime()); err != nil {
+						fmt.Fprintln(os.Stderr, &os.PathError{Op: "remove", Path: p,
+							Err: errors.New("fail to restore timestamps of base dir")})
+					}
+				}
 				continue
 			}
 		}
@@ -78,5 +107,13 @@ func rm(paths []string, recursive bool, force bool, opts rmOptions) {
 		}
 
 		fmt.Printf("Deleted %s\n", p)
+
+		if dirStat != nil {
+			hfi := dirStat.(*hdfs.FileInfo)
+			if err := client.Chtimes(dir, hfi.AccessTime(), hfi.ModTime()); err != nil {
+				fmt.Fprintln(os.Stderr, &os.PathError{Op: "remove", Path: p,
+					Err: errors.New("fail to restore timestamps of base dir")})
+			}
+		}
 	}
 }

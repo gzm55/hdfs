@@ -27,7 +27,7 @@ Global options (accepted before or after the command):
 
 Valid commands:
   ls [-CadhqRrStuUe] [FILE]...
-  rm [-f] [-r|-R] [-skipTrash] [-safely] FILE...
+  rm [-f] [-r|-R] [-skipTrash] [-safely] [--preserveDirTs] FILE...
   expunge [-immediate]
   mv [-nT] SOURCE... DEST
   mkdir [-p] FILE...
@@ -56,11 +56,11 @@ Valid commands:
   moveToLocal SOURCE DEST
   appendToFile SOURCE... DEST
   cp [-f] [-p[topax]] [-d] [-t THREADS] [-q QUEUE] SOURCE... DEST
-  rmdir [--ignore-fail-on-non-empty] DIR...
+  rmdir [--ignore-fail-on-non-empty] [--preserveDirTs] DIR...
   truncate [-w] SIZE FILE...
   concat TARGET SOURCE...
   lsr [FILE]...
-  rmr FILE...
+  rmr [--preserveDirTs] FILE...
   dus FILE...
   setrep [-Rw] [--skip-missing] REPLICATION FILE...
   allowSnapshot DIR
@@ -283,13 +283,15 @@ func main() {
 			showECPolicy:     *lse,
 		})
 	case "rm":
-		var skipTrash, safely bool
+		var skipTrash, safely, preserveDirTs bool
 		argv, skipTrash = stripBoolFlag(argv, "-skipTrash", "--skipTrash")
 		argv, safely = stripBoolFlag(argv, "-safely", "--safely")
+		argv, preserveDirTs = stripBoolFlag(argv, "-preserveDirTs", "--preserveDirTs")
 		rmOpts.Parse(argv)
 		rm(rmOpts.Args(), *rmr || *rmR, *rmf, rmOptions{
-			skipTrash: skipTrash,
-			safely:    safely,
+			skipTrash:     skipTrash,
+			safely:        safely,
+			preserveDirTs: preserveDirTs,
 		})
 	case "expunge":
 		var immediate bool
@@ -398,8 +400,10 @@ func main() {
 		cpOpts.Parse(append([]string{argv[0]}, cpArgs...))
 		cp(cpOpts.Args(), *cpf, preserve, *cpT, *cpQ)
 	case "rmdir":
+		var preserveDirTs bool
+		argv, preserveDirTs = stripBoolFlag(argv, "-preserveDirTs", "--preserveDirTs")
 		rmdirOpts.Parse(argv)
-		rmdir(rmdirOpts.Args(), *rmdirIgnore)
+		rmdir(rmdirOpts.Args(), *rmdirIgnore, preserveDirTs)
 	case "count":
 		countOpts.Parse(argv)
 		count(countOpts.Args(), countOptions{
@@ -448,13 +452,15 @@ func main() {
 			showECPolicy:     *lse,
 		})
 	case "rmr":
-		var skipTrash, safely bool
+		var skipTrash, safely, preserveDirTs bool
 		argv, skipTrash = stripBoolFlag(argv, "-skipTrash", "--skipTrash")
 		argv, safely = stripBoolFlag(argv, "-safely", "--safely")
+		argv, preserveDirTs = stripBoolFlag(argv, "-preserveDirTs", "--preserveDirTs")
 		rmOpts.Parse(append([]string{argv[0], "-r"}, argv[1:]...))
 		rm(rmOpts.Args(), true, *rmf, rmOptions{
-			skipTrash: skipTrash,
-			safely:    safely,
+			skipTrash:     skipTrash,
+			safely:        safely,
+			preserveDirTs: preserveDirTs,
 		})
 	case "dus":
 		duOpts.Parse(append([]string{argv[0], "-s"}, argv[1:]...))

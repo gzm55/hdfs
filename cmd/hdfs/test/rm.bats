@@ -54,6 +54,62 @@ OUT
   assert_output ""
 }
 
+@test "rm --preserveDirTs keeps parent mtime" {
+  before=$($HDFS stat '%y' /_test_cmd/rm)
+  sleep 1
+  run $HDFS rm --preserveDirTs /_test_cmd/rm/a
+  assert_success
+  after=$($HDFS stat '%y' /_test_cmd/rm)
+  [ "$before" = "$after" ]
+}
+
+@test "rm --skipTrash --preserveDirTs keeps parent mtime" {
+  before=$($HDFS stat '%y' /_test_cmd/rm)
+  sleep 1
+  run $HDFS rm --skipTrash --preserveDirTs /_test_cmd/rm/b
+  assert_success
+  after=$($HDFS stat '%y' /_test_cmd/rm)
+  [ "$before" = "$after" ]
+}
+
+@test "rmdir --preserveDirTs keeps parent mtime" {
+  $HDFS mkdir /_test_cmd/rm/empty
+  before=$($HDFS stat '%y' /_test_cmd/rm)
+  sleep 1
+  run $HDFS rmdir --preserveDirTs /_test_cmd/rm/empty
+  assert_success
+  after=$($HDFS stat '%y' /_test_cmd/rm)
+  [ "$before" = "$after" ]
+}
+
+@test "rm without --preserveDirTs changes parent mtime" {
+  before=$($HDFS stat '%y' /_test_cmd/rm)
+  sleep 1
+  run $HDFS rm /_test_cmd/rm/a
+  assert_success
+  after=$($HDFS stat '%y' /_test_cmd/rm)
+  [ "$before" != "$after" ]
+}
+
+@test "rmdir without --preserveDirTs changes parent mtime" {
+  $HDFS mkdir /_test_cmd/rm/empty
+  before=$($HDFS stat '%y' /_test_cmd/rm)
+  sleep 1
+  run $HDFS rmdir /_test_cmd/rm/empty
+  assert_success
+  after=$($HDFS stat '%y' /_test_cmd/rm)
+  [ "$before" != "$after" ]
+}
+
+@test "rm -f --preserveDirTs on a nonexistent file leaves parent mtime unchanged" {
+  before=$($HDFS stat '%y' /_test_cmd/rm)
+  sleep 1
+  run $HDFS rm -f --preserveDirTs /_test_cmd/rm/does-not-exist
+  assert_success
+  after=$($HDFS stat '%y' /_test_cmd/rm)
+  [ "$before" = "$after" ]
+}
+
 teardown() {
   $HDFS rm -r /_test_cmd/rm >/dev/null 2>&1 || true
 }
