@@ -62,7 +62,7 @@ Valid commands:
   lsr [FILE]...
   rmr FILE...
   dus FILE...
-  setrep [-Rw] REPLICATION FILE...
+  setrep [-Rw] [--skip-missing] REPLICATION FILE...
   allowSnapshot DIR
   disallowSnapshot DIR
   createSnapshot DIR [NAME]
@@ -462,8 +462,10 @@ func main() {
 	case "touchz":
 		touchz(argv[1:])
 	case "setrep":
+		var skipMissing bool
+		argv, skipMissing = stripBoolFlag(argv, "--skip-missing")
 		setrepOpts.Parse(argv)
-		setrep(setrepOpts.Args(), *setrepR, *setrepW)
+		setrep(setrepOpts.Args(), *setrepR, *setrepW, skipMissing)
 	case "allowSnapshot":
 		allowSnapshot(argv[1:])
 	case "disallowSnapshot":

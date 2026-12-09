@@ -299,6 +299,21 @@ OUT
   assert_output "1"
 }
 
+@test "setrep fails on a missing path" {
+  run $HDFS setrep 1 $TEST_DIR/does-not-exist
+  assert_failure
+}
+
+@test "setrep --skip-missing ignores missing paths" {
+  run $HDFS setrep --skip-missing 1 $TEST_DIR/foo.txt $TEST_DIR/does-not-exist
+  assert_success
+}
+
+@test "setrep --skip-missing succeeds when only missing paths are given" {
+  run $HDFS setrep --skip-missing 1 $TEST_DIR/does-not-exist
+  assert_success
+}
+
 @test "usage" {
   run $HDFS usage cp
   assert_success

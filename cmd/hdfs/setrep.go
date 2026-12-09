@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -9,7 +10,10 @@ import (
 	"github.com/colinmarc/hdfs/v2"
 )
 
-func setrep(args []string, recursive, wait bool) {
+// setrep changes the replication factor of the given paths. Directories are
+// traversed recursively. With skipMissing set, non-existent paths are skipped
+// and do not affect the exit status; other errors are still reported.
+func setrep(args []string, recursive, wait, skipMissing bool) {
 	if len(args) < 2 {
 		fatalWithUsage()
 	}
@@ -25,52 +29,37 @@ func setrep(args []string, recursive, wait bool) {
 	}
 
 	for _, p := range expanded {
-		info, err := client.Stat(p)
+		err := client.Walk(p, func(path string, fi os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				if skipMissing && errors.Is(walkErr, os.ErrNotExist) {
+					return nil
+				}
+				return walkErr
+			}
+			if fi == nil || fi.IsDir() {
+				return nil
+			}
+
+			hfi, ok := fi.(*hdfs.FileInfo)
+			if !ok {
+				return nil
+			}
+			// Directories are traversed by Walk; symlinks and erasure-coded
+			// files have no meaningful replication factor.
+			if hfi.IsSymlink() || hfi.IsErasureCoded() {
+				return nil
+			}
+
+			return setrepFile(client, path, uint16(replication), wait, hfi.Replication())
+		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			status = 1
-			continue
-		}
-
-		if info.IsDir() {
-			err = client.Walk(p, func(path string, fi os.FileInfo, err error) error {
-				if err != nil {
-					return err
-				} else if fi.IsDir() {
-					return nil
-				}
-
-				return setrepFile(client, path, uint16(replication), wait)
-			})
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				status = 1
-			}
-		} else {
-			if err := setrepFile(client, p, uint16(replication), wait); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				status = 1
-			}
 		}
 	}
 }
 
-func setrepFile(client *hdfs.Client, path string, replication uint16, wait bool) error {
-	info, err := client.Stat(path)
-	if err != nil {
-		return err
-	}
-
-	current := 0
-	if hfi, ok := info.(*hdfs.FileInfo); ok {
-		// Hadoop ignores erasure-coded files when changing replication.
-		if hfi.IsErasureCoded() {
-			return nil
-		}
-
-		current = hfi.Replication()
-	}
-
+func setrepFile(client *hdfs.Client, path string, replication uint16, wait bool, current int) error {
 	if err := client.SetReplication(path, replication); err != nil {
 		return err
 	}
