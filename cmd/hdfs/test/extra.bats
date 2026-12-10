@@ -299,6 +299,49 @@ OUT
   assert_output "1"
 }
 
+@test "setrep fails on a missing path" {
+  run $HDFS setrep 1 $TEST_DIR/does-not-exist
+  assert_failure
+}
+
+@test "setrep --skip-missing ignores missing paths" {
+  run $HDFS setrep --skip-missing 1 $TEST_DIR/foo.txt $TEST_DIR/does-not-exist
+  assert_success
+}
+
+@test "setrep --skip-missing succeeds when only missing paths are given" {
+  run $HDFS setrep --skip-missing 1 $TEST_DIR/does-not-exist
+  assert_success
+}
+
+@test "setrep --skip-missing skips an unmatched glob" {
+  run $HDFS setrep --skip-missing 1 "$TEST_DIR/foo.txt" "$TEST_DIR/no-such-*"
+  assert_success
+
+  run $HDFS stat '%r' "$TEST_DIR/foo.txt"
+  assert_output "1"
+}
+
+@test "setrep --skip-missing still fails on real errors" {
+  # 0 is below the NameNode's minimum replication: a real server-side error,
+  # not a "missing path", so --skip-missing must not swallow it.
+  run $HDFS setrep --skip-missing 0 "$TEST_DIR/foo.txt"
+  assert_failure
+}
+
+@test "setrep recurses into directories" {
+  run $HDFS setrep 2 "$TEST_DIR/dir"
+  assert_success
+
+  run $HDFS stat '%r' "$TEST_DIR/dir/sub/child.txt"
+  assert_output "2"
+}
+
+@test "setrep -w waits and succeeds" {
+  run $HDFS setrep -w 1 "$TEST_DIR/foo.txt"
+  assert_success
+}
+
 @test "usage" {
   run $HDFS usage cp
   assert_success
