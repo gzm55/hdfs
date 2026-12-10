@@ -61,6 +61,7 @@ var knownCommands = []string{
 	"getfattr",
 	"setfattr",
 	"test",
+	"print-minimal-config",
 	"usage",
 }
 

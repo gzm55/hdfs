@@ -44,6 +44,7 @@ Valid commands:
   df [-h] [FILE]...
   count [-qhvuexs] [-t TYPES] FILE...
   stat [FORMAT] FILE...
+  print-minimal-config
   find [FILE...] [-name PATTERN] [-iname PATTERN] [-print | -print0]
   checksum [-v] FILE...
   text [-ignoreCrc] SOURCE...
@@ -512,7 +513,7 @@ func main() {
 	case "complete":
 		complete(argv)
 	case "print-minimal-config":
-		printMinimalConfig()
+		printMinimalConfig(argv[1:])
 	case "help", "-h", "-help", "--help":
 		printHelp()
 	default:

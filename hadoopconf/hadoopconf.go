@@ -21,6 +21,7 @@ type property struct {
 }
 
 type propertyList struct {
+	XMLName  xml.Name   `xml:"configuration"`
 	Property []property `xml:"property"`
 }
 
@@ -165,11 +166,10 @@ var minimalExactKeys = map[string]struct{}{
 }
 
 // minimalPrefixes are config key prefixes the client reads dynamically, such as
-// HA nameservice entries and viewfs mount tables.
+// HA nameservice entries.
 var minimalPrefixes = []string{
 	"dfs.namenode.rpc-address.",
 	"dfs.ha.namenodes.",
-	"fs.viewfs.mounttable.",
 }
 
 // isMinimalKey reports whether key is needed to configure the client and thus
@@ -187,9 +187,9 @@ func isMinimalKey(key string) bool {
 }
 
 // Minimal returns a copy of conf with only the keys the client needs to connect:
-// namenodes (incl. HA and viewfs mounts), Kerberos, data-transfer protection,
-// client timeouts, and trash settings. It backs the `hdfs print-minimal-config`
-// command, which caches a small but sufficient configuration.
+// namenodes (incl. HA), Kerberos, data-transfer protection, client timeouts, and
+// trash settings. It backs the `hdfs print-minimal-config` command, which caches
+// a small but sufficient configuration.
 //
 // When the client starts reading a new configuration key, add it to
 // minimalExactKeys or minimalPrefixes; TestMinimalCoversSourceConfReads fails
@@ -219,41 +219,21 @@ func (conf HadoopConf) MarshalXMLFile(w io.Writer) error {
 		pList.Property = append(pList.Property, property{Name: key, Value: conf[key]})
 	}
 
-	if _, err := io.WriteString(w, `<?xml version="1.0" encoding="UTF-8" standalone="no"?>`); err != nil {
+	if _, err := io.WriteString(w, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n"); err != nil {
 		return err
 	}
 
 	enc := xml.NewEncoder(w)
+	enc.Indent("", "  ")
 	if err := enc.Encode(pList); err != nil {
 		return err
 	}
-
-	return enc.Flush()
-}
-
-// MarshalXML renders the property list with a <configuration> root element,
-// which is what Hadoop configuration files use (the default encoder would emit
-// a <propertyList> root).
-func (p propertyList) MarshalXML(enc *xml.Encoder, start xml.StartElement) error {
-	start.Name.Local = "configuration"
-	if err := enc.EncodeToken(start); err != nil {
+	if err := enc.Flush(); err != nil {
 		return err
 	}
 
-	if err := enc.EncodeToken(xml.CharData("\n")); err != nil {
-		return err
-	}
-
-	for _, prop := range p.Property {
-		if err := enc.Encode(prop); err != nil {
-			return err
-		}
-		if err := enc.EncodeToken(xml.CharData("\n")); err != nil {
-			return err
-		}
-	}
-
-	return enc.EncodeToken(start.End())
+	_, err := io.WriteString(w, "\n")
+	return err
 }
 
 // Namenodes returns the namenode hosts for the default filesystem. The

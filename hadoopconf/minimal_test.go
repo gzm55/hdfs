@@ -6,9 +6,10 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -60,8 +61,11 @@ func TestMarshalXMLFileRoundTrip(t *testing.T) {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "<configuration>") {
-		t.Errorf("output missing <configuration> root: %s", out)
+	if !strings.Contains(out, "?>\n<configuration>") {
+		t.Errorf("XML declaration and root should be on separate lines: %s", out)
+	}
+	if !strings.HasSuffix(out, "</configuration>\n") {
+		t.Errorf("output should end with a newline after </configuration>: %q", out)
 	}
 	if strings.Contains(out, "<propertyList") {
 		t.Errorf("output has <propertyList> root: %s", out)
@@ -76,15 +80,19 @@ func TestMarshalXMLFileRoundTrip(t *testing.T) {
 	}
 }
 
-// TestMinimalCoversSourceConfReads guards against drift between the keys the
-// client reads via conf["..."] and the minimal-config allowlist: any new key
-// that is not covered makes this test fail.
+// TestMinimalCoversSourceConfReads guards against drift in both directions
+// between the config keys read from source and the minimal-config allowlist:
+//   - every config-like key read via m["..."] must be covered by the allowlist;
+//   - every allowlist entry must actually be read somewhere (no dead entries).
+//
+// It is a static heuristic: keys constructed at runtime (variables, consts,
+// fmt.Sprintf) are not visible.
 func TestMinimalCoversSourceConfReads(t *testing.T) {
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot determine source location")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
 	}
-	root := filepath.Dir(filepath.Dir(thisFile))
+	root := filepath.Dir(cwd) // module root (parent of hadoopconf)
 
 	type read struct {
 		key    string
@@ -92,7 +100,7 @@ func TestMinimalCoversSourceConfReads(t *testing.T) {
 	}
 	var reads []read
 
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -120,11 +128,8 @@ func TestMinimalCoversSourceConfReads(t *testing.T) {
 			if !ok {
 				return true
 			}
-			if id, ok := idx.X.(*ast.Ident); !ok || id.Name != "conf" {
-				return true
-			}
 			key, prefix := indexKey(idx.Index)
-			if key != "" {
+			if key != "" && isHadoopConfKey(key) {
 				reads = append(reads, read{key: key, prefix: prefix})
 			}
 			return true
@@ -135,23 +140,51 @@ func TestMinimalCoversSourceConfReads(t *testing.T) {
 		t.Fatalf("scan sources: %v", err)
 	}
 	if len(reads) == 0 {
-		t.Fatal("no conf[...] reads found; scan is broken")
+		t.Fatal("no config reads found; scan is broken")
 	}
 
 	for _, r := range reads {
 		if r.prefix {
 			if !isMinimalKey(r.key + "x") {
-				t.Errorf("minimal config misses dynamic key prefix %q (read via conf[...])", r.key)
+				t.Errorf("minimal config misses dynamic key prefix %q", r.key)
 			}
 		} else if !isMinimalKey(r.key) {
-			t.Errorf("minimal config misses key %q (read via conf[...])", r.key)
+			t.Errorf("minimal config misses key %q", r.key)
+		}
+	}
+
+	exact := make(map[string]bool)
+	for _, r := range reads {
+		if !r.prefix {
+			exact[r.key] = true
+		}
+	}
+	for key := range minimalExactKeys {
+		if !exact[key] {
+			t.Errorf("minimal allowlist key %q is never read in source", key)
+		}
+	}
+	for _, prefix := range minimalPrefixes {
+		if !slices.ContainsFunc(reads, func(r read) bool { return strings.HasPrefix(r.key, prefix) }) {
+			t.Errorf("minimal allowlist prefix %q is never read in source", prefix)
 		}
 	}
 }
 
-// indexKey returns the string key of a conf[...] index expression. For
-// concatenations like conf["dfs.ha.namenodes."+ns] it returns the leading
-// literal and reports it as a prefix.
+// isHadoopConfKey filters string keys so unrelated maps do not trigger the
+// allowlist check.
+func isHadoopConfKey(key string) bool {
+	for _, prefix := range []string{"fs.", "dfs.", "hadoop.", "io.", "mapreduce.", "yarn."} {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// indexKey returns the string key of a m[...] index expression. For
+// concatenations like m["dfs.ha.namenodes."+ns] it returns the leading literal
+// and reports it as a prefix.
 func indexKey(expr ast.Expr) (key string, prefix bool) {
 	switch e := expr.(type) {
 	case *ast.BasicLit:
