@@ -323,8 +323,9 @@ OUT
 }
 
 @test "setrep --skip-missing still fails on real errors" {
-  # foo.txt is a file, so foo.txt/child is ENOTDIR, not "missing".
-  run $HDFS setrep --skip-missing 1 "$TEST_DIR/foo.txt/child"
+  # 0 is below the NameNode's minimum replication: a real server-side error,
+  # not a "missing path", so --skip-missing must not swallow it.
+  run $HDFS setrep --skip-missing 0 "$TEST_DIR/foo.txt"
   assert_failure
 }
 
