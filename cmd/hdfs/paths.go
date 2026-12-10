@@ -89,6 +89,13 @@ func splitHDFSURL(raw string) (host, p string) {
 }
 
 func getClientAndExpandedPaths(paths []string) ([]string, *hdfs.Client, error) {
+	return getClientAndExpandedPathsOpt(paths, false)
+}
+
+// getClientAndExpandedPathsOpt is like getClientAndExpandedPaths but, when
+// ignoreUnmatchedGlob is set, a glob that matches nothing is skipped instead of
+// failing the whole command.
+func getClientAndExpandedPathsOpt(paths []string, ignoreUnmatchedGlob bool) ([]string, *hdfs.Client, error) {
 	paths, nn, err := normalizePaths(paths)
 	if err != nil {
 		return nil, nil, err
@@ -99,7 +106,7 @@ func getClientAndExpandedPaths(paths []string) ([]string, *hdfs.Client, error) {
 		return nil, nil, err
 	}
 
-	expanded, err := expandPaths(client, paths)
+	expanded, err := expandPathsOpt(client, paths, ignoreUnmatchedGlob)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -197,6 +204,11 @@ func expandGlobs(client *hdfs.Client, globbedPath string) ([]string, error) {
 }
 
 func expandPaths(client *hdfs.Client, paths []string) ([]string, error) {
+	return expandPathsOpt(client, paths, false)
+}
+
+// expandPathsOpt expands globs, optionally skipping globs that match nothing.
+func expandPathsOpt(client *hdfs.Client, paths []string, ignoreUnmatchedGlob bool) ([]string, error) {
 	var res []string
 	home := userDir(client)
 
@@ -210,6 +222,9 @@ func expandPaths(client *hdfs.Client, paths []string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			} else if len(expanded) == 0 {
+				if ignoreUnmatchedGlob {
+					continue
+				}
 				// Fake a PathError for consistency.
 				return nil, &os.PathError{"stat", p, os.ErrNotExist}
 			}

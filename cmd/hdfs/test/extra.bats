@@ -314,6 +314,33 @@ OUT
   assert_success
 }
 
+@test "setrep --skip-missing skips an unmatched glob" {
+  run $HDFS setrep --skip-missing 1 "$TEST_DIR/foo.txt" "$TEST_DIR/no-such-*"
+  assert_success
+
+  run $HDFS stat '%r' "$TEST_DIR/foo.txt"
+  assert_output "1"
+}
+
+@test "setrep --skip-missing still fails on real errors" {
+  # foo.txt is a file, so foo.txt/child is ENOTDIR, not "missing".
+  run $HDFS setrep --skip-missing 1 "$TEST_DIR/foo.txt/child"
+  assert_failure
+}
+
+@test "setrep recurses into directories" {
+  run $HDFS setrep 2 "$TEST_DIR/dir"
+  assert_success
+
+  run $HDFS stat '%r' "$TEST_DIR/dir/sub/child.txt"
+  assert_output "2"
+}
+
+@test "setrep -w waits and succeeds" {
+  run $HDFS setrep -w 1 "$TEST_DIR/foo.txt"
+  assert_success
+}
+
 @test "usage" {
   run $HDFS usage cp
   assert_success

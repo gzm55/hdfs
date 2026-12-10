@@ -463,7 +463,7 @@ func main() {
 		touchz(argv[1:])
 	case "setrep":
 		var skipMissing bool
-		argv, skipMissing = stripBoolFlag(argv, "--skip-missing")
+		argv, skipMissing = stripBoolFlag(argv, "-skip-missing", "--skip-missing")
 		setrepOpts.Parse(argv)
 		setrep(setrepOpts.Args(), *setrepR, *setrepW, skipMissing)
 	case "allowSnapshot":

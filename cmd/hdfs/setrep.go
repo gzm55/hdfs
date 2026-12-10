@@ -11,8 +11,9 @@ import (
 )
 
 // setrep changes the replication factor of the given paths. Directories are
-// traversed recursively. With skipMissing set, non-existent paths are skipped
-// and do not affect the exit status; other errors are still reported.
+// traversed recursively. With skipMissing set, non-existent paths (and globs
+// that match nothing) are skipped and do not affect the exit status; other
+// errors are still reported.
 func setrep(args []string, recursive, wait, skipMissing bool) {
 	if len(args) < 2 {
 		fatalWithUsage()
@@ -23,11 +24,12 @@ func setrep(args []string, recursive, wait, skipMissing bool) {
 		fatal("invalid replication factor:", args[0])
 	}
 
-	expanded, client, err := getClientAndExpandedPaths(args[1:])
+	expanded, client, err := getClientAndExpandedPathsOpt(args[1:], skipMissing)
 	if err != nil {
 		fatal(err)
 	}
 
+	rep := uint16(replication)
 	for _, p := range expanded {
 		err := client.Walk(p, func(path string, fi os.FileInfo, walkErr error) error {
 			if walkErr != nil {
@@ -42,7 +44,7 @@ func setrep(args []string, recursive, wait, skipMissing bool) {
 
 			hfi, ok := fi.(*hdfs.FileInfo)
 			if !ok {
-				return nil
+				return setrepFile(client, path, rep, wait, 0)
 			}
 			// Directories are traversed by Walk; symlinks and erasure-coded
 			// files have no meaningful replication factor.
@@ -50,7 +52,19 @@ func setrep(args []string, recursive, wait, skipMissing bool) {
 				return nil
 			}
 
-			return setrepFile(client, path, uint16(replication), wait, hfi.Replication())
+			err := setrepFile(client, path, rep, wait, hfi.Replication())
+			if err != nil && skipMissing {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				// A file that vanished after listing makes setReplication return
+				// result=false (a generic error); re-check to tell it apart from
+				// a real failure.
+				if _, statErr := client.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+					return nil
+				}
+			}
+			return err
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
