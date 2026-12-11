@@ -60,7 +60,7 @@ Valid commands:
   truncate [-w] SIZE FILE...
   concat TARGET SOURCE...
   lsr [FILE]...
-  rmr [--preserveDirTs] FILE...
+  rmr [-skipTrash] [-safely] FILE...
   dus FILE...
   setrep [-Rw] [--skip-missing] REPLICATION FILE...
   allowSnapshot DIR
@@ -452,15 +452,13 @@ func main() {
 			showECPolicy:     *lse,
 		})
 	case "rmr":
-		var skipTrash, safely, preserveDirTs bool
+		var skipTrash, safely bool
 		argv, skipTrash = stripBoolFlag(argv, "-skipTrash", "--skipTrash")
 		argv, safely = stripBoolFlag(argv, "-safely", "--safely")
-		argv, preserveDirTs = stripBoolFlag(argv, "-preserveDirTs", "--preserveDirTs")
 		rmOpts.Parse(append([]string{argv[0], "-r"}, argv[1:]...))
 		rm(rmOpts.Args(), true, *rmf, rmOptions{
-			skipTrash:     skipTrash,
-			safely:        safely,
-			preserveDirTs: preserveDirTs,
+			skipTrash: skipTrash,
+			safely:    safely,
 		})
 	case "dus":
 		duOpts.Parse(append([]string{argv[0], "-s"}, argv[1:]...))

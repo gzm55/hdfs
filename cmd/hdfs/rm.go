@@ -60,23 +60,14 @@ func rm(paths []string, recursive bool, force bool, opts rmOptions) {
 
 		var dir string
 		var dirStat os.FileInfo
-		if opts.preserveDirTs {
-			// save the parent stat so we can restore its mtime/atime
-			dir = path.Dir(p)
-			if dir == p {
-				// p is the root dir; nothing to preserve
-				dirStat = nil
-			} else {
-				dirStat, err = client.Stat(dir)
-				if err != nil || !dirStat.IsDir() {
-					fmt.Fprintln(os.Stderr, &os.PathError{Op: "remove", Path: p,
-						Err: errors.New("base dir does not exist or is not a directory")})
-					dirStat = nil
-				}
-			}
-		}
 
 		if trash != nil {
+			// Capture just before the destructive call so the Stat -> Chtimes
+			// window stays as small as possible.
+			if opts.preserveDirTs {
+				dir, dirStat = parentTimes(client, p)
+			}
+
 			moved, err := trash.moveToTrash(p)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, &os.PathError{"remove", p,
@@ -86,13 +77,7 @@ func rm(paths []string, recursive bool, force bool, opts rmOptions) {
 			}
 
 			if moved {
-				if dirStat != nil {
-					hfi := dirStat.(*hdfs.FileInfo)
-					if err := client.Chtimes(dir, hfi.AccessTime(), hfi.ModTime()); err != nil {
-						fmt.Fprintln(os.Stderr, &os.PathError{Op: "remove", Path: p,
-							Err: errors.New("fail to restore timestamps of base dir")})
-					}
-				}
+				restoreParentTimes(client, dir, dirStat)
 				continue
 			}
 		}
@@ -101,19 +86,52 @@ func rm(paths []string, recursive bool, force bool, opts rmOptions) {
 			continue
 		}
 
+		if opts.preserveDirTs {
+			// Re-capture right before RemoveAll (trash, if any, did not move it).
+			dir, dirStat = parentTimes(client, p)
+		}
+
 		err = client.RemoveAll(p)
 		if err != nil {
 			fatal(err)
 		}
 
 		fmt.Printf("Deleted %s\n", p)
+		restoreParentTimes(client, dir, dirStat)
+	}
+}
 
-		if dirStat != nil {
-			hfi := dirStat.(*hdfs.FileInfo)
-			if err := client.Chtimes(dir, hfi.AccessTime(), hfi.ModTime()); err != nil {
-				fmt.Fprintln(os.Stderr, &os.PathError{Op: "remove", Path: p,
-					Err: errors.New("fail to restore timestamps of base dir")})
-			}
-		}
+// parentTimes returns the parent directory of p and its FileInfo so the caller
+// can restore the parent's mtime afterwards. A nil stat means there is nothing
+// to restore (p is the root, or the parent is unavailable).
+func parentTimes(client *hdfs.Client, p string) (string, os.FileInfo) {
+	dir := path.Dir(p)
+	if dir == p {
+		return "", nil
+	}
+
+	stat, err := client.Stat(dir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, &os.PathError{Op: "stat", Path: dir, Err: err})
+		return "", nil
+	}
+	if !stat.IsDir() {
+		fmt.Fprintln(os.Stderr, &os.PathError{Op: "stat", Path: dir,
+			Err: errors.New("not a directory")})
+		return "", nil
+	}
+
+	return dir, stat
+}
+
+func restoreParentTimes(client *hdfs.Client, dir string, stat os.FileInfo) {
+	if stat == nil {
+		return
+	}
+
+	// Directories don't track atime; pass nil so it is left untouched.
+	mtime := stat.ModTime()
+	if err := client.ChtimesPartial(dir, nil, &mtime); err != nil {
+		fmt.Fprintln(os.Stderr, &os.PathError{Op: "chtimes", Path: dir, Err: err})
 	}
 }

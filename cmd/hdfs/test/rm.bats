@@ -54,59 +54,56 @@ OUT
   assert_output ""
 }
 
-@test "rm --preserveDirTs keeps parent mtime" {
-  before=$($HDFS stat '%y' /_test_cmd/rm)
-  sleep 1
-  run $HDFS rm --preserveDirTs /_test_cmd/rm/a
+# atime and mtime in milliseconds, so no sleep is needed and atime is checked too.
+dir_times() { $HDFS stat '%X %Y' "$1"; }
+
+@test "rm --preserveDirTs keeps parent times (trash path)" {
+  before=$(dir_times /_test_cmd/rm)
+  run $HDFS -Dfs.trash.interval=1440 rm --preserveDirTs /_test_cmd/rm/a
   assert_success
-  after=$($HDFS stat '%y' /_test_cmd/rm)
+  after=$(dir_times /_test_cmd/rm)
   [ "$before" = "$after" ]
 }
 
-@test "rm --skipTrash --preserveDirTs keeps parent mtime" {
-  before=$($HDFS stat '%y' /_test_cmd/rm)
-  sleep 1
+@test "rm --skipTrash --preserveDirTs keeps parent times (delete path)" {
+  before=$(dir_times /_test_cmd/rm)
   run $HDFS rm --skipTrash --preserveDirTs /_test_cmd/rm/b
   assert_success
-  after=$($HDFS stat '%y' /_test_cmd/rm)
+  after=$(dir_times /_test_cmd/rm)
   [ "$before" = "$after" ]
 }
 
-@test "rmdir --preserveDirTs keeps parent mtime" {
+@test "rmdir --preserveDirTs keeps parent times" {
   $HDFS mkdir /_test_cmd/rm/empty
-  before=$($HDFS stat '%y' /_test_cmd/rm)
-  sleep 1
+  before=$(dir_times /_test_cmd/rm)
   run $HDFS rmdir --preserveDirTs /_test_cmd/rm/empty
   assert_success
-  after=$($HDFS stat '%y' /_test_cmd/rm)
+  after=$(dir_times /_test_cmd/rm)
   [ "$before" = "$after" ]
 }
 
 @test "rm without --preserveDirTs changes parent mtime" {
-  before=$($HDFS stat '%y' /_test_cmd/rm)
-  sleep 1
+  before=$(dir_times /_test_cmd/rm)
   run $HDFS rm /_test_cmd/rm/a
   assert_success
-  after=$($HDFS stat '%y' /_test_cmd/rm)
+  after=$(dir_times /_test_cmd/rm)
   [ "$before" != "$after" ]
 }
 
 @test "rmdir without --preserveDirTs changes parent mtime" {
   $HDFS mkdir /_test_cmd/rm/empty
-  before=$($HDFS stat '%y' /_test_cmd/rm)
-  sleep 1
+  before=$(dir_times /_test_cmd/rm)
   run $HDFS rmdir /_test_cmd/rm/empty
   assert_success
-  after=$($HDFS stat '%y' /_test_cmd/rm)
+  after=$(dir_times /_test_cmd/rm)
   [ "$before" != "$after" ]
 }
 
-@test "rm -f --preserveDirTs on a nonexistent file leaves parent mtime unchanged" {
-  before=$($HDFS stat '%y' /_test_cmd/rm)
-  sleep 1
+@test "rm -f --preserveDirTs on a nonexistent file leaves parent times unchanged" {
+  before=$(dir_times /_test_cmd/rm)
   run $HDFS rm -f --preserveDirTs /_test_cmd/rm/does-not-exist
   assert_success
-  after=$($HDFS stat '%y' /_test_cmd/rm)
+  after=$(dir_times /_test_cmd/rm)
   [ "$before" = "$after" ]
 }
 

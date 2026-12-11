@@ -4,10 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"syscall"
-
-	"github.com/colinmarc/hdfs/v2"
 )
 
 func rmdir(args []string, ignoreNonEmpty, preserveDirTs bool) {
@@ -36,19 +33,8 @@ func rmdir(args []string, ignoreNonEmpty, preserveDirTs bool) {
 		var dir string
 		var dirStat os.FileInfo
 		if preserveDirTs {
-			// save the parent stat so we can restore its mtime/atime
-			dir = path.Dir(p)
-			if dir == p {
-				// p is the root dir; nothing to preserve
-				dirStat = nil
-			} else {
-				dirStat, err = client.Stat(dir)
-				if err != nil || !dirStat.IsDir() {
-					fmt.Fprintln(os.Stderr, &os.PathError{Op: "rmdir", Path: p,
-						Err: errors.New("base dir does not exist or is not a directory")})
-					dirStat = nil
-				}
-			}
+			// Capture right before Remove so the Stat -> Chtimes window is small.
+			dir, dirStat = parentTimes(client, p)
 		}
 
 		err = client.Remove(p)
@@ -59,12 +45,9 @@ func rmdir(args []string, ignoreNonEmpty, preserveDirTs bool) {
 
 			fmt.Fprintln(os.Stderr, err)
 			status = 1
-		} else if dirStat != nil {
-			hfi := dirStat.(*hdfs.FileInfo)
-			if err := client.Chtimes(dir, hfi.AccessTime(), hfi.ModTime()); err != nil {
-				fmt.Fprintln(os.Stderr, &os.PathError{Op: "rmdir", Path: p,
-					Err: errors.New("fail to restore timestamps of base dir")})
-			}
+			continue
 		}
+
+		restoreParentTimes(client, dir, dirStat)
 	}
 }
