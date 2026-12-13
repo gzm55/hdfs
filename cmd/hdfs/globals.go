@@ -3,13 +3,24 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
+	"sync"
 
+	"github.com/colinmarc/hdfs/v2"
 	"github.com/colinmarc/hdfs/v2/hadoopconf"
 )
 
 var (
+	confOnce      sync.Once
+	cachedConf    hadoopconf.HadoopConf
+	cachedConfErr error
+
+	tokenOnce      sync.Once
+	cachedToken    *hdfs.Token
+	cachedTokenErr error
+
 	// confOverrides holds values passed with Hadoop's -D option.
 	confOverrides = make(hadoopconf.HadoopConf)
 	// confFiles holds extra XML resources passed with -conf, in order.
@@ -91,9 +102,39 @@ func setConfOverride(property string) error {
 	return nil
 }
 
-// loadHadoopConf loads the environment configuration, overlays the -conf
-// resources (when given), and finally applies -D overrides.
+// loadHadoopConf loads the effective Hadoop configuration, caching the result
+// for the lifetime of the process.
 func loadHadoopConf() (hadoopconf.HadoopConf, error) {
+	confOnce.Do(func() {
+		cachedConf, cachedConfErr = doLoadHadoopConf()
+	})
+	return cachedConf, cachedConfErr
+}
+
+// getDelegationToken loads the delegation token from -tokenCacheFile or
+// HADOOP_TOKEN_FILE_LOCATION, caching the result for the lifetime of the
+// process.
+func getDelegationToken() (*hdfs.Token, error) {
+	tokenOnce.Do(func() {
+		path := tokenCacheFile
+		if path == "" {
+			path = os.Getenv("HADOOP_TOKEN_FILE_LOCATION")
+		}
+		if path == "" {
+			return
+		}
+
+		cachedToken, cachedTokenErr = hdfs.LoadDelegationTokenFile(path)
+		if cachedTokenErr != nil {
+			cachedTokenErr = fmt.Errorf("Problem loading delegation token file %q: %s", path, cachedTokenErr)
+		}
+	})
+	return cachedToken, cachedTokenErr
+}
+
+// doLoadHadoopConf builds the effective configuration: environment, then
+// -conf files, then -D overrides.
+func doLoadHadoopConf() (hadoopconf.HadoopConf, error) {
 	conf, err := hadoopconf.LoadFromEnvironment()
 	if err != nil {
 		return nil, err

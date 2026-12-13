@@ -5,13 +5,28 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	krb "github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
 	"github.com/jcmturner/gokrb5/v8/credentials"
 )
 
+var (
+	krbClientOnce sync.Once
+	krbClient     *krb.Client
+	krbClientErr  error
+)
+
+// getKerberosClient loads the Kerberos client once per process.
 func getKerberosClient() (*krb.Client, error) {
+	krbClientOnce.Do(func() {
+		krbClient, krbClientErr = doGetKerberosClient()
+	})
+	return krbClient, krbClientErr
+}
+
+func doGetKerberosClient() (*krb.Client, error) {
 	configPath, err := kerberosConfigPath()
 	if err != nil {
 		return nil, err

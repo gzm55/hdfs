@@ -607,15 +607,11 @@ func getClient(namenode string) (*hdfs.Client, error) {
 		return nil, errors.New("Couldn't find a namenode to connect to. You should specify hdfs://<namenode>:<port> in your paths. Alternatively, set HADOOP_NAMENODE or HADOOP_CONF_DIR in your environment.")
 	}
 
-	tokenFile := tokenCacheFile
-	if tokenFile == "" {
-		tokenFile = os.Getenv("HADOOP_TOKEN_FILE_LOCATION")
+	token, err := getDelegationToken()
+	if err != nil {
+		return nil, err
 	}
-	if tokenFile != "" {
-		token, err := hdfs.LoadDelegationTokenFile(tokenFile)
-		if err != nil {
-			return nil, fmt.Errorf("Problem loading delegation token file %q: %s", tokenFile, err)
-		}
+	if token != nil {
 		options.Token = token
 	}
 
