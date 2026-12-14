@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -144,6 +145,17 @@ func parseXML(data []byte) (HadoopConf, error) {
 	}
 
 	return conf, nil
+}
+
+// HdfsHomeDir returns the home directory of user for an hdfs filesystem:
+// dfs.user.home.dir.prefix (default /user) joined with user.
+func (conf HadoopConf) HdfsHomeDir(user string) string {
+	prefix := conf["dfs.user.home.dir.prefix"]
+	if prefix == "" {
+		prefix = "/user"
+	}
+
+	return path.Join(prefix, user)
 }
 
 // Namenodes returns the namenode hosts for the default filesystem. The
