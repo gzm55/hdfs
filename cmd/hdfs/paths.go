@@ -2,11 +2,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"strings"
 
 	"github.com/colinmarc/hdfs/v2"
+	"github.com/colinmarc/hdfs/v2/hadoopconf"
 )
 
 var (
@@ -14,13 +16,19 @@ var (
 )
 
 func userDir(client *hdfs.Client) string {
-	// Kerberos principals are "user/host@REALM"; HDFS home directories use
-	// the short user name, like UserGroupInformation.getShortUserName().
-	user, _, _ := strings.Cut(client.User(), "@")
-	user, _, _ = strings.Cut(user, "/")
-
 	conf, _ := loadHadoopConf()
-	return conf.HdfsHomeDir(user)
+	_, mountTable := conf.DefaultFS()
+	home := cwd(conf, mountTable, client.User())
+
+	// The client talks to the target filesystem, so with viewfs the home must
+	// be mapped through the mount table (FS.getHomeDirectory semantics).
+	if mountTable == "" {
+		return home
+	}
+	if _, mapped, ok := conf.ViewfsReparseFilename(mountTable, home); ok {
+		return mapped
+	}
+	return home
 }
 
 // resolvePath converts a relative HDFS path into an absolute one under
@@ -32,38 +40,94 @@ func resolvePath(client *hdfs.Client, p string) string {
 	return p
 }
 
-// normalizePaths parses the hosts out of HDFS URLs and cleans path components
-// without mangling glob characters ('?', '[', '*') or literal '#', '%', ':'.
-// If multiple HDFS urls with differing hosts are passed in, it returns an error.
+// normalizePaths resolves the filesystem for each path and cleans path
+// components without mangling glob characters ('?', '[', '*') or literal '#',
+// '%', ':'. For viewfs paths (including a viewfs default filesystem) it maps
+// the path through the mount table and returns the target nameservice id.
+// If paths resolve to differing namenodes it returns errMultipleNamenodeUrls.
 func normalizePaths(paths []string) ([]string, string, error) {
+	conf, err := loadHadoopConf()
+	if err != nil {
+		return nil, "", err
+	}
+	return normalizePathsWithConf(conf, paths, "")
+}
+
+// cwd returns the working directory used when a path is empty: the home
+// directory of the default filesystem. user may be a full principal
+// ("user/host@REALM"); it is shortened here, like getShortUserName().
+func cwd(conf hadoopconf.HadoopConf, mountTable, user string) string {
+	user, _, _ = strings.Cut(user, "@")
+	user, _, _ = strings.Cut(user, "/")
+	return conf.HomeDir(mountTable, user)
+}
+
+// normalizePathsWithConf resolves the filesystem for each path. user is the
+// (unshortened) effective user used to expand relative paths against the
+// working directory; when empty it is resolved lazily with getUser().
+func normalizePathsWithConf(conf hadoopconf.HadoopConf, paths []string, user string) ([]string, string, error) {
 	namenode := ""
 	cleanPaths := make([]string, 0, len(paths))
+	_, defMountTable := conf.DefaultFS()
 
 	for _, rawurl := range paths {
-		host, p := splitHDFSURL(rawurl)
+		scheme, host, p := splitHDFSURL(rawurl)
+
+		// A viewfs path, explicit (host) or via the default mount table;
+		// empty/relative paths are expanded against the working directory.
+		if strings.EqualFold(scheme, "viewfs") || (scheme == "" && defMountTable != "") {
+			mountTable := host
+			if mountTable == "" {
+				mountTable = defMountTable
+			}
+			if !path.IsAbs(p) {
+				// The injected user (tests) wins; otherwise resolve it once.
+				if user == "" {
+					var err error
+					user, err = getUser()
+					if err != nil {
+						return nil, "", err
+					}
+				}
+				p = path.Join(cwd(conf, mountTable, user), p)
+			}
+
+			nsid, mapped, ok := conf.ViewfsReparseFilename(mountTable, p)
+			if !ok {
+				return nil, "", fmt.Errorf("no mount point for %q in viewfs mount table %q", p, mountTable)
+			}
+			if namenode != "" && namenode != nsid {
+				return nil, "", errMultipleNamenodeUrls
+			}
+
+			namenode = nsid
+			cleanPaths = append(cleanPaths, path.Clean(mapped))
+			continue
+		}
+
+		// hdfs, or a path without a scheme: resolve the host, keep the path.
 		if host != "" {
 			if namenode != "" && namenode != host {
 				return nil, "", errMultipleNamenodeUrls
 			}
-
 			namenode = host
 		}
-
 		cleanPaths = append(cleanPaths, path.Clean(p))
 	}
 
 	return cleanPaths, namenode, nil
 }
 
-// splitHDFSURL extracts the authority (host[:port]) and path from a URI like
-// "hdfs://nn:9000/dir/file?glob" without invoking net/url.Parse, which would
+// splitHDFSURL splits a URI like "hdfs://nn:9000/dir/file?glob" into scheme,
+// authority (host[:port]) and path without invoking net/url.Parse, which would
 // strip '?' queries, '#' fragments, or reject literal '%' characters in HDFS
-// paths and globs.
-func splitHDFSURL(raw string) (host, p string) {
+// paths and globs. A string without "scheme://" is returned as the path.
+func splitHDFSURL(raw string) (scheme, host, p string) {
 	idx := strings.Index(raw, "://")
 	if idx <= 0 {
-		return "", raw
+		return "", "", raw
 	}
+
 	// Verify scheme characters per RFC 3986 so a path like "a:b://c" isn't
 	// mistaken for a URL.
 	for i := 0; i < idx; i++ {
@@ -71,10 +135,10 @@ func splitHDFSURL(raw string) (host, p string) {
 		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 		isDigit := c >= '0' && c <= '9'
 		if i == 0 && !isAlpha {
-			return "", raw
+			return "", "", raw
 		}
 		if !isAlpha && !isDigit && c != '+' && c != '-' && c != '.' {
-			return "", raw
+			return "", "", raw
 		}
 	}
 
@@ -82,9 +146,9 @@ func splitHDFSURL(raw string) (host, p string) {
 	slash := strings.IndexByte(rest, '/')
 	if slash < 0 {
 		// e.g. "hdfs://nn:9000" refers to the root directory "/"
-		return rest, "/"
+		return raw[:idx], rest, "/"
 	}
-	return rest[:slash], rest[slash:]
+	return raw[:idx], rest[:slash], rest[slash:]
 }
 
 func getClientAndExpandedPaths(paths []string) ([]string, *hdfs.Client, error) {

@@ -54,6 +54,16 @@ conf_default_fs() {
   assert_success
 }
 
+@test "-fs with a nameservice id resolves via dfs.nameservices" {
+  default_fs=$(conf_default_fs)
+  [ -n "$default_fs" ] || skip "cannot read fs.defaultFS from HADOOP_CONF_DIR"
+  nn=${default_fs#hdfs://}
+
+  run $HDFS -Ddfs.nameservices=ns1 -Ddfs.namenode.rpc-address.ns1="$nn" \
+            -fs hdfs://ns1 ls /
+  assert_success
+}
+
 @test "-conf loads an additional configuration file" {
   default_fs=$(conf_default_fs)
   [ -n "$default_fs" ] || skip "cannot read fs.defaultFS from HADOOP_CONF_DIR"

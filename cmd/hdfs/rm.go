@@ -77,6 +77,6 @@ func rm(paths []string, recursive bool, force bool, opts rmOptions) {
 			fatal(err)
 		}
 
-		fmt.Printf("Deleted %s\n", p)
+		fmt.Printf("Deleted hdfs://%s%s\n", client.NSID(), p)
 	}
 }

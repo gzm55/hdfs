@@ -22,7 +22,8 @@ type countOptions struct {
 
 func count(paths []string, opts countOptions) {
 	if len(paths) == 0 {
-		fatalWithUsage()
+		// Hadoop's count defaults to the current working directory.
+		paths = []string{"."}
 	}
 
 	expanded, client, err := getClientAndExpandedPaths(paths)

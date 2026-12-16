@@ -74,6 +74,33 @@ func TestNamenodesForNameservice(t *testing.T) {
 	assert.Nil(t, conf.NamenodesForNameservice("unknown"))
 }
 
+func TestNamenodesForNameserviceDirect(t *testing.T) {
+	// Non-HA, single address.
+	simple := HadoopConf{
+		"dfs.nameservices":             "ns1",
+		"dfs.namenode.rpc-address.ns1": "nn1:8020",
+	}
+	assert.Equal(t, []string{"nn1:8020"}, simple.NamenodesForNameservice("ns1"))
+
+	// HA list with blank and unconfigured entries is filtered.
+	ha := HadoopConf{
+		"dfs.nameservices":                 "ns1",
+		"dfs.ha.namenodes.ns1":             " nn1, ,nn2",
+		"dfs.namenode.rpc-address.ns1.nn1": "nn1:8020",
+		"dfs.namenode.rpc-address.ns1.nn2": "nn2:8020",
+	}
+	assert.Equal(t, []string{"nn1:8020", "nn2:8020"}, ha.NamenodesForNameservice("ns1"))
+
+	// Java semantics: the HA list wins; a bare rpc-address.<ns> is ignored.
+	mixed := HadoopConf{
+		"dfs.nameservices":                 "ns1",
+		"dfs.namenode.rpc-address.ns1":     "single:8020",
+		"dfs.ha.namenodes.ns1":             "nn1",
+		"dfs.namenode.rpc-address.ns1.nn1": "nn1:8020",
+	}
+	assert.Equal(t, []string{"nn1:8020"}, mixed.NamenodesForNameservice("ns1"))
+}
+
 func TestNamenodesForNameserviceUnknown(t *testing.T) {
 	conf := HadoopConf{
 		"dfs.ha.namenodes.ns1":             "nn1",

@@ -121,3 +121,14 @@ func (t *Token) MaxDate() (time.Time, error) {
 
 	return time.UnixMilli(ident.MaxDate), nil
 }
+
+// Owner returns the owner recorded in the delegation token's identifier, if
+// it can be parsed.
+func (t *Token) Owner() (string, error) {
+	ident, err := ParseDelegationTokenIdentifier(t.Identifier)
+	if err != nil {
+		return "", err
+	}
+
+	return ident.Owner, nil
+}

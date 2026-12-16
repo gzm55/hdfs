@@ -5,8 +5,6 @@ import (
 	"os"
 	"path"
 	"strings"
-
-	"github.com/colinmarc/hdfs/v2"
 )
 
 type findCondition struct {
@@ -32,20 +30,13 @@ func find(args []string) {
 		fatal(err)
 	}
 
-	var expanded []string
-	var client *hdfs.Client
 	if len(paths) == 0 {
-		client, err = getClient("")
-		if err != nil {
-			fatal(err)
-		}
+		paths = []string{""}
+	}
 
-		expanded = []string{userDir(client)}
-	} else {
-		expanded, client, err = getClientAndExpandedPaths(paths)
-		if err != nil {
-			fatal(err)
-		}
+	expanded, client, err := getClientAndExpandedPaths(paths)
+	if err != nil {
+		fatal(err)
 	}
 
 	for _, p := range expanded {

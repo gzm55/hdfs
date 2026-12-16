@@ -575,7 +575,9 @@ func getClient(namenode string) (*hdfs.Client, error) {
 		namenode = os.Getenv("HADOOP_NAMENODE")
 	}
 
-	cacheKey := namenode + "\x00" + globalOptionsKey()
+	// Global options (-D/-conf/-fs/-tokenCacheFile) are parsed once per
+	// process, so the namenode alone identifies a cached client.
+	cacheKey := namenode
 	if cachedClients[cacheKey] != nil {
 		return cachedClients[cacheKey], nil
 	}
@@ -587,18 +589,28 @@ func getClient(namenode string) (*hdfs.Client, error) {
 
 	options := hdfs.ClientOptionsFromConf(conf)
 	if namenode != "" {
-		// A namenode may be given as a nameservice in a federated cluster.
+		if strings.HasPrefix(namenode, "viewfs://") {
+			return nil, fmt.Errorf("unresolved viewfs namenode %q", namenode)
+		}
+		options.NSID = namenode
 		if nns := conf.NamenodesForNameservice(namenode); nns != nil {
 			options.Addresses = nns
 		} else {
 			options.Addresses = strings.Split(namenode, ",")
+			if len(options.Addresses) > 0 {
+				options.NSID = options.Addresses[0]
+			}
 		}
 	} else if len(options.Addresses) == 0 {
 		if envNN := os.Getenv("HADOOP_NAMENODE"); envNN != "" {
+			options.NSID = envNN
 			if nns := conf.NamenodesForNameservice(envNN); nns != nil {
 				options.Addresses = nns
 			} else {
 				options.Addresses = strings.Split(envNN, ",")
+				if len(options.Addresses) > 0 {
+					options.NSID = options.Addresses[0]
+				}
 			}
 		}
 	}

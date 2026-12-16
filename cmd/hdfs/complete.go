@@ -105,15 +105,11 @@ func completePath(fragment string) {
 	}
 
 	fullPath := paths[0]
-	if fragment == "" {
-		fullPath = userDir(client) + "/"
-	} else {
-		if !path.IsAbs(fullPath) {
-			fullPath = resolvePath(client, fullPath)
-		}
-		if hasGlob(fullPath) {
-			return
-		}
+	if !path.IsAbs(fullPath) {
+		fullPath = resolvePath(client, fullPath)
+	}
+	if fragment != "" && hasGlob(fullPath) {
+		return
 	}
 
 	var dir, prefix string

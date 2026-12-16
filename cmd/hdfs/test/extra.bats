@@ -293,7 +293,7 @@ OUT
 @test "setrep" {
   run $HDFS setrep 1 $TEST_DIR/foo.txt
   assert_success
-  assert_output "Replication 1 set: $TEST_DIR/foo.txt"
+  [[ "$output" == "Replication 1 set: hdfs://"*"$TEST_DIR/foo.txt" ]]
 
   run $HDFS stat '%r' $TEST_DIR/foo.txt
   assert_output "1"

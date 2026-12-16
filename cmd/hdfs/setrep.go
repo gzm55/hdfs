@@ -78,7 +78,7 @@ func setrepFile(client *hdfs.Client, path string, replication uint16, wait bool,
 		return err
 	}
 
-	fmt.Printf("Replication %d set: %s\n", replication, path)
+	fmt.Printf("Replication %d set: hdfs://%s%s\n", replication, client.NSID(), path)
 
 	if !wait {
 		return nil

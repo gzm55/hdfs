@@ -147,17 +147,6 @@ func parseXML(data []byte) (HadoopConf, error) {
 	return conf, nil
 }
 
-// HdfsHomeDir returns the home directory of user for an hdfs filesystem:
-// dfs.user.home.dir.prefix (default /user) joined with user.
-func (conf HadoopConf) HdfsHomeDir(user string) string {
-	prefix := conf["dfs.user.home.dir.prefix"]
-	if prefix == "" {
-		prefix = "/user"
-	}
-
-	return path.Join(prefix, user)
-}
-
 // Namenodes returns the namenode hosts for the default filesystem. The
 // returned slice will be sorted and deduped.
 //
@@ -273,4 +262,140 @@ func dedupeSorted(addrs []string) []string {
 
 	sort.Strings(unique)
 	return unique
+}
+
+// DefaultFS returns the nameservice id and viewfs mount table of the default
+// filesystem. For viewfs the table is non-empty and nsid carries the scheme;
+// an empty viewfs host resolves to the default mount table. Otherwise ("", "").
+func (conf HadoopConf) DefaultFS() (nsid, mountTable string) {
+	raw := conf["fs.defaultFS"]
+	if raw == "" {
+		raw = conf["fs.default.name"]
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", ""
+	}
+
+	if strings.EqualFold(u.Scheme, "viewfs") {
+		mountTable = u.Host
+		if mountTable == "" {
+			mountTable = conf.DefaultViewfsMountTable()
+		}
+		return "viewfs://" + mountTable, mountTable
+	}
+	if strings.EqualFold(u.Scheme, "hdfs") {
+		return u.Host, ""
+	}
+	return "", ""
+}
+
+// DefaultViewfsMountTable returns the name of the default viewfs mount table,
+// honoring fs.viewfs.mounttable.default.name.key (default "default").
+func (conf HadoopConf) DefaultViewfsMountTable() string {
+	if value := conf["fs.viewfs.mounttable.default.name.key"]; value != "" {
+		return value
+	}
+
+	return "default"
+}
+
+// HomeDir returns <prefix>/<user>: fs.viewfs.mounttable.<mt>.homedir for a
+// viewfs mount table, or dfs.user.home.dir.prefix when mt is empty (hdfs). The
+// prefix defaults to /user.
+func (conf HadoopConf) HomeDir(mountTable, user string) string {
+	key := "dfs.user.home.dir.prefix"
+	if mountTable != "" {
+		key = "fs.viewfs.mounttable." + mountTable + ".homedir"
+	}
+	prefix := conf[key]
+	if prefix == "" {
+		prefix = "/user"
+	}
+
+	return path.Join(prefix, user)
+}
+
+// HdfsHomeDir returns the home directory of user for an hdfs filesystem.
+func (conf HadoopConf) HdfsHomeDir(user string) string {
+	return conf.HomeDir("", user)
+}
+
+// collapseSlashes removes duplicate separators and a trailing separator, but
+// keeps "." and ".." components (and an empty path) for later resolution.
+func collapseSlashes(p string) string {
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
+	if len(p) > 1 {
+		p = strings.TrimSuffix(p, "/")
+	}
+	return p
+}
+
+// ViewfsReparseFilename maps the absolute viewfs path absPath (in mountTable,
+// default table when empty) to the target hdfs nameservice id and path, using
+// the longest link.<prefix> match and falling back to linkFallback. ok is false
+// when neither matches. Paths are matched verbatim apart from collapsing
+// separators, so '?', '#', '%' and globs are preserved.
+func (conf HadoopConf) ViewfsReparseFilename(mountTable, absPath string) (string, string, bool) {
+	mountTable = strings.TrimPrefix(mountTable, "viewfs://")
+	if mountTable == "" {
+		mountTable = conf.DefaultViewfsMountTable()
+	}
+
+	// Match on Hadoop-normalized components; "." and ".." are resolved below.
+	absPath = collapseSlashes(absPath)
+
+	dirs := strings.Split(absPath, "/")
+	prefix := "fs.viewfs.mounttable." + mountTable + "."
+	for i := len(dirs); i > 0; i-- {
+		prefixPath := strings.Join(dirs[0:i], "/")
+		if prefixPath == "" {
+			continue
+		}
+
+		key := prefix + "link." + prefixPath
+		value, ok := conf[key]
+		if !ok && prefixPath != "/" {
+			// Accept mount table entries written with a trailing slash.
+			value, ok = conf[key+"/"]
+		}
+		if !ok {
+			continue
+		}
+
+		host, target := splitTargetPath(value)
+		target = collapseSlashes(target)
+		if postfix := strings.Join(dirs[i:], "/"); postfix != "" {
+			target = path.Join(target, postfix)
+		}
+
+		return host, target, true
+	}
+
+	if value, ok := conf[prefix+"linkFallback"]; ok {
+		if host, base := splitTargetPath(value); host != "" {
+			// The fallback target acts as a chroot prefix, with the full viewfs
+			// path appended (ChRootedFileSystem semantics).
+			return host, path.Join(collapseSlashes(base), absPath), true
+		}
+	}
+
+	return "", "", false
+}
+
+// splitTargetPath splits a link target like "hdfs://host[:port][/path]" into
+// host and path without net/url. path is "/" when the target has no path.
+func splitTargetPath(target string) (host, p string) {
+	rest := target
+	if i := strings.Index(target, "://"); i >= 0 {
+		rest = target[i+3:]
+	}
+	if s := strings.IndexByte(rest, '/'); s >= 0 {
+		return rest[:s], rest[s:]
+	}
+
+	return rest, "/"
 }

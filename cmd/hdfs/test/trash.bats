@@ -22,7 +22,7 @@ teardown() {
 
   run $HDFS rm $TEST_DIR/plain
   assert_success
-  assert_output "Deleted $TEST_DIR/plain"
+  [[ "$output" == "Deleted hdfs://"*"$TEST_DIR/plain" ]]
 
   run $HDFS test -e "$TRASH/Current$TEST_DIR/plain"
   assert_failure
@@ -33,7 +33,7 @@ teardown() {
 
   run $HDFS -Dfs.trash.interval=1440 rm $TEST_DIR/trashed
   assert_success
-  assert_output ""
+  [[ "$output" == "Moved: 'hdfs://"*"$TEST_DIR/trashed' to trash at: hdfs://"*"$TRASH/Current$TEST_DIR/trashed" ]]
 
   run $HDFS test -e $TEST_DIR/trashed
   assert_failure
@@ -54,7 +54,7 @@ teardown() {
 
   run $HDFS -Dfs.trash.interval=1440 rm -f $TEST_DIR/force
   assert_success
-  assert_output ""
+  [[ "$output" == "Moved: 'hdfs://"*"$TEST_DIR/force' to trash at: hdfs://"*"$TRASH/Current$TEST_DIR/force" ]]
 
   run $HDFS test -e "$TRASH/Current$TEST_DIR/force"
   assert_success
@@ -65,7 +65,7 @@ teardown() {
 
   run $HDFS -Dfs.trash.interval=1440 rm -skipTrash $TEST_DIR/skip
   assert_success
-  assert_output "Deleted $TEST_DIR/skip"
+  [[ "$output" == "Deleted hdfs://"*"$TEST_DIR/skip" ]]
 
   run $HDFS test -e "$TRASH/Current$TEST_DIR/skip"
   assert_failure

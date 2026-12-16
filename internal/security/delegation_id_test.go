@@ -9,25 +9,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// tokenIdentifier assembles a token identifier per
+// AbstractDelegationTokenIdentifier.writeImpl: byte 0 + Text owner + Text
+// renewer + Text realUser + vLong issueDate + vLong maxDate + vInt
+// sequenceNumber + vInt masterKeyId.
+func tokenIdentifier(owner string, issueDate, maxDate int64, seq, masterKeyId int) []byte {
+	data := &bytes.Buffer{}
+	data.WriteByte(0x00) // version
+	data.Write(vInt(len(owner)))
+	data.WriteString(owner)
+	data.Write(vInt(0)) // renewer (empty)
+	data.Write(vInt(0)) // realUser (empty)
+	data.Write(vInt(int(issueDate)))
+	data.Write(vInt(int(maxDate)))
+	data.Write(vInt(seq))
+	data.Write(vInt(masterKeyId))
+	return data.Bytes()
+}
+
 func TestParseDelegationTokenIdentifier(t *testing.T) {
-	// Assembled per AbstractDelegationTokenIdentifier.writeImpl:
-	// byte 0 + Text owner + Text renewer + Text realUser + vLong issueDate +
-	// vLong maxDate + vInt sequenceNumber + vInt masterKeyId.
 	issueDate := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
 	maxDate := issueDate + 8*24*3600*1000 // ~8 days later
 
-	data := &bytes.Buffer{}
-	data.WriteByte(0x00) // version
-	data.Write(vInt(9))
-	data.WriteString("hdfsuser1") // owner
-	data.Write(vInt(0))           // renewer (empty)
-	data.Write(vInt(0))           // realUser (empty)
-	data.Write(vInt(int(issueDate)))
-	data.Write(vInt(int(maxDate)))
-	data.Write(vInt(7)) // sequenceNumber
-	data.Write(vInt(3)) // masterKeyId
-
-	ident, err := ParseDelegationTokenIdentifier(data.Bytes())
+	ident, err := ParseDelegationTokenIdentifier(
+		tokenIdentifier("hdfsuser1", issueDate, maxDate, 7, 3))
 	require.NoError(t, err)
 
 	assert.Equal(t, "hdfsuser1", ident.Owner)
@@ -46,17 +51,7 @@ func TestTokenMaxDate(t *testing.T) {
 	issueDate := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
 	maxDate := issueDate + 8*24*3600*1000
 
-	data := &bytes.Buffer{}
-	data.WriteByte(0x00)
-	data.Write(vInt(0)) // owner
-	data.Write(vInt(0)) // renewer
-	data.Write(vInt(0)) // realUser
-	data.Write(vInt(int(issueDate)))
-	data.Write(vInt(int(maxDate)))
-	data.Write(vInt(0))
-	data.Write(vInt(0))
-
-	token := &Token{Identifier: data.Bytes()}
+	token := &Token{Identifier: tokenIdentifier("", issueDate, maxDate, 0, 0)}
 
 	maxDateGot, err := token.MaxDate()
 	require.NoError(t, err)
@@ -74,5 +69,18 @@ func TestParseDelegationTokenIdentifierErrors(t *testing.T) {
 
 	// Empty.
 	_, err = ParseDelegationTokenIdentifier(nil)
+	assert.Error(t, err)
+}
+
+func TestTokenOwner(t *testing.T) {
+	issueDate := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+
+	token := &Token{Identifier: tokenIdentifier("hdfsuser1", issueDate, issueDate, 0, 0)}
+
+	owner, err := token.Owner()
+	require.NoError(t, err)
+	assert.Equal(t, "hdfsuser1", owner)
+
+	_, err = (&Token{Identifier: []byte{0x09}}).Owner()
 	assert.Error(t, err)
 }

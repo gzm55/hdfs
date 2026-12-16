@@ -48,13 +48,13 @@ type lsOptions struct {
 }
 
 func ls(paths []string, opts lsOptions) {
+	if len(paths) == 0 {
+		paths = []string{""}
+	}
+
 	paths, client, err := getClientAndExpandedPaths(paths)
 	if err != nil {
 		fatal(err)
-	}
-
-	if len(paths) == 0 {
-		paths = []string{userDir(client)}
 	}
 
 	// -e needs the long format; otherwise there is no column to put the

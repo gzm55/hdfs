@@ -79,6 +79,9 @@ type Client struct {
 type ClientOptions struct {
 	// Addresses specifies the namenode(s) to connect to.
 	Addresses []string
+	// NSID is the nameservice id (or address) of the cluster the client
+	// connects to, used to build fully-qualified URIs.
+	NSID string
 	// User specifies which HDFS user the client will act as. It is required
 	// unless kerberos authentication is enabled, in which case it is overridden
 	// by the username set in KerberosClient.
@@ -193,7 +196,11 @@ type ClientOptions struct {
 //	   options.KerberosClient = getKerberosClient()
 //	}
 func ClientOptionsFromConf(conf hadoopconf.HadoopConf) ClientOptions {
-	options := ClientOptions{Addresses: conf.Namenodes()}
+	nsid, _ := conf.DefaultFS()
+	options := ClientOptions{
+		Addresses: conf.Namenodes(),
+		NSID:      nsid,
+	}
 
 	options.UseDatanodeHostname = strings.EqualFold(strings.TrimSpace(conf["dfs.client.use.datanode.hostname"]), "true")
 
@@ -278,7 +285,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		// On Windows, os/user.Current().Username is "DOMAIN\user", but HDFS
 		// expects the bare account name. Kerberos supplies its own username.
 		if options.KerberosClient == nil {
-			options.User = normalizeUser(options.User)
+			options.User = NormalizeUser(options.User)
 		}
 	} else if options.User == "" {
 		return nil, errors.New("delegation token provided, but the token owner could not be determined")
@@ -327,10 +334,10 @@ func NewClient(options ClientOptions) (*Client, error) {
 	return c, nil
 }
 
-// normalizeUser converts a local username into the form HDFS expects. On
+// NormalizeUser converts a local username into the form HDFS expects. On
 // Windows, os/user.Current().Username is "DOMAIN\user"; HDFS wants just the
 // account name.
-func normalizeUser(name string) string {
+func NormalizeUser(name string) string {
 	if runtime.GOOS == "windows" {
 		if i := strings.LastIndexByte(name, '\\'); i >= 0 {
 			return name[i+1:]
@@ -403,6 +410,12 @@ func New(address string) (*Client, error) {
 // current system user or the kerberos principal.
 func (c *Client) User() string {
 	return c.namenode.User
+}
+
+// NSID returns the nameservice id (or viewfs mount table id) of the cluster the
+// client is connected to, if known.
+func (c *Client) NSID() string {
+	return c.options.NSID
 }
 
 // Name returns the unique name that the Client uses in communication

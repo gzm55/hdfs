@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sort"
+	"os/user"
 	"strings"
 	"sync"
 
@@ -20,6 +20,10 @@ var (
 	tokenOnce      sync.Once
 	cachedToken    *hdfs.Token
 	cachedTokenErr error
+
+	userOnce      sync.Once
+	cachedUser    string
+	cachedUserErr error
 
 	// confOverrides holds values passed with Hadoop's -D option.
 	confOverrides = make(hadoopconf.HadoopConf)
@@ -132,6 +136,52 @@ func getDelegationToken() (*hdfs.Token, error) {
 	return cachedToken, cachedTokenErr
 }
 
+// getUser returns the effective user, in Hadoop's order of precedence:
+// delegation token owner, Kerberos principal, HADOOP_USER_NAME, OS user. The
+// full (unshortened) name is returned; cwd shortens it for home directories.
+func getUser() (string, error) {
+	userOnce.Do(func() {
+		token, err := getDelegationToken()
+		if err != nil {
+			cachedUserErr = err
+			return
+		}
+		if token != nil {
+			cachedUser, cachedUserErr = token.Owner()
+			return
+		}
+
+		conf, err := loadHadoopConf()
+		if err != nil {
+			cachedUserErr = err
+			return
+		}
+
+		if strings.EqualFold(strings.TrimSpace(conf["hadoop.security.authentication"]), "kerberos") {
+			krb, err := getKerberosClient()
+			if err != nil {
+				cachedUserErr = err
+				return
+			}
+			cachedUser = krb.Credentials.UserName()
+			return
+		}
+
+		if u := os.Getenv("HADOOP_USER_NAME"); u != "" {
+			cachedUser = u
+			return
+		}
+
+		u, err := user.Current()
+		if err != nil {
+			cachedUserErr = err
+			return
+		}
+		cachedUser = hdfs.NormalizeUser(u.Username)
+	})
+	return cachedUser, cachedUserErr
+}
+
 // doLoadHadoopConf builds the effective configuration: environment, then
 // -conf files, then -D overrides.
 func doLoadHadoopConf() (hadoopconf.HadoopConf, error) {
@@ -164,27 +214,4 @@ func doLoadHadoopConf() (hadoopconf.HadoopConf, error) {
 	}
 
 	return conf, nil
-}
-
-// globalOptionsKey returns a stable string used to isolate cached clients
-// that were built with different -D/-conf/-fs/-tokenCacheFile settings.
-func globalOptionsKey() string {
-	keys := make([]string, 0, len(confOverrides))
-	for key := range confOverrides {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	var b strings.Builder
-	b.WriteString(strings.Join(confFiles, "\x01"))
-	b.WriteString("\x00")
-	b.WriteString(tokenCacheFile)
-	for _, key := range keys {
-		b.WriteString("\x00")
-		b.WriteString(key)
-		b.WriteString("=")
-		b.WriteString(confOverrides[key])
-	}
-
-	return b.String()
 }

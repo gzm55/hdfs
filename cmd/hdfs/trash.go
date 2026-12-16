@@ -152,6 +152,8 @@ func (t *trashPolicy) moveToTrash(p string) (bool, error) {
 			continue
 		}
 
+		fmt.Printf("Moved: 'hdfs://%s%s' to trash at: hdfs://%s%s\n",
+			t.client.NSID(), p, t.client.NSID(), trashPath)
 		return true, nil
 	}
 

@@ -12,7 +12,7 @@ setup() {
 @test "rm" {
   run $HDFS rm /_test_cmd/rm/a
   assert_success
-  assert_output "Deleted /_test_cmd/rm/a"
+  [[ "$output" == "Deleted hdfs://"*"/_test_cmd/rm/a" ]]
 
   run $HDFS ls /_test_cmd/rm/a
   assert_failure
@@ -21,7 +21,7 @@ setup() {
 @test "rm dir" {
   run $HDFS rm -r /_test_cmd/rm/dir
   assert_success
-  assert_output "Deleted /_test_cmd/rm/dir"
+  [[ "$output" == "Deleted hdfs://"*"/_test_cmd/rm/dir" ]]
 
   run $HDFS ls /_test_cmd/rm/dir
   assert_failure
