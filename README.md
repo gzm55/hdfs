@@ -151,7 +151,11 @@ Recent additions for `hadoop fs` parity and stronger diagnostics include
 algorithm name and serialized checksum used by `hdfs checksum`),
 `Client.CheckAccess`, `Client.Concat`, `Client.ChtimesPartial`, and
 `Client.Namenodes`. `ClientOptions.DatanodeReadTimeout` bounds how long a read
-waits for the next datanode packet. Erasure-coded metadata is visible through
+waits for the next datanode packet. `ClientOptions.NSID` and `Client.NSID()`
+carry the resolved nameservice id or address for building fully-qualified URIs;
+the viewfs/nameservice primitives (`DefaultFS`, `HomeDir`,
+`ViewfsReparseFilename`, `DefaultViewfsMountTable`) live in the `hadoopconf`
+package. Erasure-coded metadata is visible through
 `FileInfo.IsErasureCoded`, `FileInfo.ErasureCodingPolicy`, and
 `FileInfo.StoragePolicyID`; data I/O returns `ErrErasureCoded`.
 
@@ -337,6 +341,15 @@ hdfs -Ddfs.client.use.datanode.hostname=true ls /
 hdfs -fs hdfs://namenode:8020 ls /tmp
 hdfs -conf /path/to/extra-site.xml count /tmp
 ```
+
+`fs.defaultFS` (or `-fs`) may name a Hadoop nameservice id (`hdfs://ns1`) or a
+viewfs mount table (`viewfs://cluster`). Viewfs paths resolve through the
+mount table's longest `fs.viewfs.mounttable.<mt>.link.<prefix>` match, falling
+back to `linkFallback`; the home directory follows
+`fs.viewfs.mounttable.<mt>.homedir` (viewfs) or `dfs.user.home.dir.prefix`
+(hdfs), both defaulting to `/user`. Empty and relative paths resolve against
+that home, so `hdfs ls` with no arguments lists it, and `rm`, `setrep` and
+`trash` messages print fully-qualified `hdfs://<nameservice><path>` URIs.
 
 Notable flags and commands beyond the unix-style core:
 
